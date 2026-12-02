@@ -8,6 +8,7 @@ LABEL org.opencontainers.image.source="https://github.com/bro-da/ansible-webhook
       org.opencontainers.image.description="Webhook service for authenticated Ansible playbook jobs" \
       org.opencontainers.image.licenses="MIT"
 RUN apt-get update \
+    && apt-get upgrade -y --no-install-recommends \
     && apt-get install -y --no-install-recommends ca-certificates openssh-client \
     && rm -rf /var/lib/apt/lists/* \
     && python -m pip install --no-cache-dir ansible-core==2.20.12 \
