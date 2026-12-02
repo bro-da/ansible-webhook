@@ -50,10 +50,9 @@ Playbook hooks take their playbook and inventory from the hook configuration. To
 
 ### Queue authenticated Ansible jobs
 
-Add `ansible-jobs` to enable the job API for a hook. Use a `playbooks` map for
-request-selected playbooks, or set `execute-playbook` on the hook to use one
-fixed playbook. Each target specifies an Ansible `--limit` pattern and the
-name of an environment variable containing its bearer token.
+Add `ansible-jobs` to enable authenticated submissions and status tracking.
+See the [Ansible setup guide](Ansible-Setup.md) for a runnable localhost
+example and deployment instructions.
 
 ```yaml
 - id: deploy
@@ -73,49 +72,31 @@ name of an environment variable containing its bearer token.
         secret-env: WEBHOOK_PRODUCTION_TOKEN
 ```
 
-Set the named variables in the webhook service environment before loading
-the configuration. Use different tokens to grant access to individual targets.
-A `secret-env` under `ansible-jobs` supplies the default for targets that omit
-it. Existing `trigger-rule` checks still apply to submissions. For remote
-requests, use HTTPS to protect bearer tokens in transit.
+| Key under `ansible-jobs` | Behavior |
+| --- | --- |
+| `playbooks` | Maps public playbook aliases to paths on the controller. Omit this map when the hook uses a fixed `execute-playbook`. |
+| `targets` | Maps public target aliases to target definitions. At least one target is required. |
+| `targets.<alias>.limit` | Ansible host or group pattern passed to `--limit`. Required for every target. |
+| `targets.<alias>.queue` | Optional queue name. Defaults to the value of `limit`. Use the same name to serialize jobs across targets or hooks within one webhook process. |
+| `targets.<alias>.secret-env` | Environment variable holding the target's bearer token. Overrides the hook-wide default. |
+| `secret-env` | Optional default token variable for targets without their own. Each target must resolve to a populated token. |
+| `timeout` | Positive Go duration, such as `30s` or `10m`. Defaults to `30m` and applies once a job starts. |
 
-Submit a job using `POST`. Choose each alias using either a query parameter
-(`playbook` or `target`) or its corresponding header
-(`X-Ansible-Playbook` or `X-Ansible-Target`). Send each selector once.
-For a fixed `execute-playbook`, send only the target selector.
+The job endpoint accepts `POST` with `Authorization: Bearer TOKEN`. Select
+the playbook using `playbook` or `X-Ansible-Playbook`, and the target using
+`target` or `X-Ansible-Target`. Each selector accepts a single configured
+alias. For a fixed playbook, send only the target selector. Existing
+`trigger-rule` checks also apply to submissions.
 
-```sh
-curl -i -X POST 'https://webhook.example.com/hooks/deploy?playbook=deploy&target=staging' \
-  -H "Authorization: Bearer $WEBHOOK_STAGING_TOKEN"
-```
+A successful submission returns HTTP `202` and a JSON job record. Fetch the
+URL in the `Location` header with `GET` and the same target credential.
+With the default prefix, that path is `/hooks/_ansible/jobs/{id}`.
+The record contains `id`, `hook`, `target`, `status`, and `queued_at`. It
+also includes `playbook` for an alias-based playbook, `started_at` and
+`finished_at` as the job progresses, and `exit_code` when available.
 
-The response is HTTP 202 with a job ID, status, and a `Location` header. Send
-a GET request to that location with the same bearer token.
-
-```sh
-curl 'https://webhook.example.com/hooks/_ansible/jobs/JOB_ID' \
-  -H "Authorization: Bearer $WEBHOOK_STAGING_TOKEN"
-```
-
-The job moves from `queued` to `running`, then to `succeeded`, `failed`, or
-`timed-out`. Status includes timestamps and an exit code when available.
-Queue entries run in submission order per queue within a webhook process.
-The target's `limit` is its queue name by default. Set the same explicit
-`queue` on targets that should serialize together across hooks, including
-targets whose inventory patterns overlap.
-
-The timeout starts when Ansible starts running and defaults to 30 minutes.
-On Unix, webhook terminates the local Ansible process group when the timeout
-expires. Tasks already running on remote hosts depend on Ansible and the
-remote connection for cancellation. Job and queue state is kept in memory
-and resets on service restart. The server keeps up to 128 job records, expires
-finished records after one hour, and evicts the oldest finished record at
-capacity. It returns HTTP 503 if the capacity is filled entirely by
-unfinished jobs. Managed requests accept up to 1 MiB of body data.
-
-Managed jobs report status and discard playbook output. The application
-logs job metadata and omits Ansible request dumps, query strings, passed
-environment values, and playbook output. Request values passed to Ansible
-through the environment or temporary files use names beginning with
-`HOOK_`. Outside the job API, a fixed playbook hook can still return output
-when `include-command-output-in-response` is enabled.
+Job submissions always use the job response format. The command response
+message, success code, and output capture options apply to hooks outside
+the job API. To pass selected request data into managed jobs, use
+`pass-environment-to-command` or `pass-file-to-command` with `HOOK_` environment
+variable names.

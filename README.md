@@ -1,4 +1,16 @@
-# What is webhook? ![build-status][badge]
+# Ansible Webhook
+
+Run Ansible playbooks from HTTP webhooks. Authenticated Ansible jobs accept
+allowlisted playbook and target names through headers or query parameters.
+Each target queue runs one job at a time, and callers can check progress at
+the status URL returned when a job is submitted.
+
+- [Ansible setup and operations guide](docs/Ansible-Setup.md) covers
+  installation, inventory, tokens, a localhost example, and troubleshooting.
+- [Hook configuration reference](docs/Hook-Definition.md) covers the fixed
+  playbook and queued job modes, alongside the upstream command hooks.
+
+## Upstream webhook ![build-status][badge]
 
  <img src="https://github.com/adnanh/webhook/raw/development/docs/logo/logo-128x128.png" alt="Webhook" align="left" />
  
@@ -26,13 +38,19 @@ Everything else is the responsibility of the command's author.
 # Getting started
 ## Installation
 ### Building from source
-To get started, first make sure you've properly set up your [Go](http://golang.org/doc/install) 1.21 or newer environment and then run
-```bash
-$ go build github.com/adnanh/webhook
-```
-to build the latest version of the [webhook][w].
+Install [Go](https://go.dev/doc/install) 1.22 or later and build this repository.
 
-### Using package manager
+```sh
+git clone https://github.com/bro-da/ansible-webhook.git
+cd ansible-webhook
+go build -o webhook .
+```
+
+For playbook hooks, install Ansible on the same machine and put
+`ansible-playbook` on the webhook process's `PATH`.
+
+### Upstream packages
+These packages provide the upstream webhook. Build this fork from source to use the Ansible job API.
 #### Snap store
 [![Get it from the Snap Store](https://snapcraft.io/static/images/badges/en/snap-store-white.svg)](https://snapcraft.io/webhook)
 
@@ -45,7 +63,7 @@ If you are using Debian linux ("stretch" or later), you can install webhook usin
 #### FreeBSD
 If you are using FreeBSD, you can install webhook using `pkg install webhook`.
 
-### Download prebuilt binaries
+### Upstream prebuilt binaries
 Prebuilt binaries for different architectures are available at [GitHub Releases](https://github.com/adnanh/webhook/releases).
 
 ## Configuration
