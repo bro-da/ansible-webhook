@@ -89,6 +89,8 @@ By performing a simple HTTP GET or POST request to that endpoint, your specified
 
 However, hook defined like that could pose a security threat to your system, because anyone who knows your endpoint, can send a request and execute your command. To prevent that, you can use the `"trigger-rule"` property for your hook, to specify the exact circumstances under which the hook would be triggered. For example, you can use them to add a secret that you must supply as a parameter in order to successfully trigger the hook. Please check out the [Hook rules page](docs/Hook-Rules.md) for detailed list of available rules and their  usage.
 
+To run an Ansible playbook when a hook fires, see [Run an Ansible playbook](docs/Hook-Definition.md#run-an-ansible-playbook).
+
 ## Multipart Form Data
 [webhook][w] provides limited support the parsing of multipart form data.
 Multipart form data can contain two types of parts: values and files.

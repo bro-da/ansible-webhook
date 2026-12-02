@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/dustin/go-humanize"
@@ -13,19 +14,21 @@ import (
 
 // Logger is a middleware that logs useful data about each HTTP request.
 type Logger struct {
-	Logger middleware.LoggerInterface
+	Logger    middleware.LoggerInterface
+	omitQuery func(*http.Request) bool
 }
 
 // NewLogger creates a new RequestLogger Handler.
-func NewLogger() func(next http.Handler) http.Handler {
-	return middleware.RequestLogger(&Logger{})
+func NewLogger(omitQuery func(*http.Request) bool) func(next http.Handler) http.Handler {
+	return middleware.RequestLogger(&Logger{omitQuery: omitQuery})
 }
 
 // NewLogEntry creates a new LogEntry for the request.
 func (l *Logger) NewLogEntry(r *http.Request) middleware.LogEntry {
 	e := &LogEntry{
-		req: r,
-		buf: &bytes.Buffer{},
+		Logger: l,
+		req:    r,
+		buf:    &bytes.Buffer{},
 	}
 
 	return e
@@ -46,7 +49,11 @@ func (l *LogEntry) Write(status, totalBytes int, header http.Header, elapsed tim
 	}
 
 	fmt.Fprintf(l.buf, "%03d | %s | %s | ", status, humanize.IBytes(uint64(totalBytes)), elapsed)
-	l.buf.WriteString(l.req.Host + " | " + l.req.Method + " " + l.req.RequestURI)
+	requestURI := l.req.RequestURI
+	if l.omitQuery != nil && l.omitQuery(l.req) {
+		requestURI, _, _ = strings.Cut(requestURI, "?")
+	}
+	l.buf.WriteString(l.req.Host + " | " + l.req.Method + " " + requestURI)
 	log.Print(l.buf.String())
 }
 

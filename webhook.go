@@ -1,8 +1,10 @@
 package main
 
 import (
+	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io/ioutil"
@@ -13,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/adnanh/webhook/internal/hook"
@@ -55,6 +58,7 @@ var (
 	hooksFiles      hook.HooksFiles
 
 	loadedHooksFromFiles = make(map[string]hook.Hooks)
+	hooksMu              sync.RWMutex
 
 	watcher *fsnotify.Watcher
 	signals chan os.Signal
@@ -66,6 +70,12 @@ var (
 )
 
 func matchLoadedHook(id string) *hook.Hook {
+	hooksMu.RLock()
+	defer hooksMu.RUnlock()
+	return matchLoadedHookLocked(id)
+}
+
+func matchLoadedHookLocked(id string) *hook.Hook {
 	for _, hooks := range loadedHooksFromFiles {
 		if hook := hooks.Match(id); hook != nil {
 			return hook
@@ -76,6 +86,8 @@ func matchLoadedHook(id string) *hook.Hook {
 }
 
 func lenLoadedHooks() int {
+	hooksMu.RLock()
+	defer hooksMu.RUnlock()
 	sum := 0
 	for _, hooks := range loadedHooksFromFiles {
 		sum += len(hooks)
@@ -195,9 +207,6 @@ func main() {
 
 	log.Println("version " + version + " starting")
 
-	// set os signal watcher
-	setupSignals()
-
 	// load and parse hooks
 	for _, hooksFilePath := range hooksFiles {
 		log.Printf("attempting to load hooks from %s\n", hooksFilePath)
@@ -255,7 +264,10 @@ func main() {
 				return
 			}
 		}
+	}
 
+	setupSignals()
+	if watcher != nil {
 		go watchForFileChange()
 	}
 
@@ -265,11 +277,26 @@ func main() {
 		middleware.UseXRequestIDHeaderOption(*useXRequestID),
 		middleware.XRequestIDLimitOption(*xRequestIDLimit),
 	))
-	r.Use(middleware.NewLogger())
+	r.Use(func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			h := matchLoadedHook(mux.Vars(r)["id"])
+			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), requestHookKey{}, h)))
+		})
+	})
+	r.Use(middleware.NewLogger(isAnsibleRequest))
 	r.Use(chimiddleware.Recoverer)
 
 	if *debug {
-		r.Use(middleware.Dumper(log.Writer()))
+		r.Use(func(next http.Handler) http.Handler {
+			dump := middleware.Dumper(log.Writer())(next)
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if isAnsibleRequest(r) {
+					next.ServeHTTP(w, r)
+					return
+				}
+				dump.ServeHTTP(w, r)
+			})
+		})
 	}
 
 	// Clean up input
@@ -285,6 +312,7 @@ func main() {
 		fmt.Fprint(w, "OK")
 	})
 
+	r.HandleFunc(ansibleStatusRoute()+"/{ansibleJobID:[a-f0-9]{32}}", ansibleJobStatus)
 	r.HandleFunc(hooksURL, hookHandler)
 
 	// Create common HTTP server settings
@@ -313,6 +341,20 @@ func main() {
 	log.Print(svr.ServeTLS(ln, *cert, *key))
 }
 
+type requestHookKey struct{}
+
+func requestHook(r *http.Request) *hook.Hook {
+	if h, ok := r.Context().Value(requestHookKey{}).(*hook.Hook); ok {
+		return h
+	}
+	return matchLoadedHook(mux.Vars(r)["id"])
+}
+
+func isAnsibleRequest(r *http.Request) bool {
+	h := requestHook(r)
+	return mux.Vars(r)["ansibleJobID"] != "" || h != nil && h.RunsAnsible()
+}
+
 func hookHandler(w http.ResponseWriter, r *http.Request) {
 	req := &hook.Request{
 		ID:         middleware.GetReqID(r.Context()),
@@ -324,11 +366,30 @@ func hookHandler(w http.ResponseWriter, r *http.Request) {
 	// TODO: rename this to avoid confusion with Request.ID
 	id := mux.Vars(r)["id"]
 
-	matchedHook := matchLoadedHook(id)
+	matchedHook := requestHook(r)
 	if matchedHook == nil {
 		w.WriteHeader(http.StatusNotFound)
 		fmt.Fprint(w, "Hook not found.")
 		return
+	}
+
+	var selection ansibleSelection
+	if matchedHook.AnsibleJobs != nil {
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", http.MethodPost)
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		var ok bool
+		selection, ok = selectAnsibleRun(matchedHook, r)
+		if !ok {
+			http.Error(w, "Supply a configured Ansible playbook and target.", http.StatusBadRequest)
+			return
+		}
+		if !requireAnsibleToken(w, r, selection.target.SecretEnv) {
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, ansibleBodyLimit)
 	}
 
 	// Check for allowed methods
@@ -381,6 +442,11 @@ func hookHandler(w http.ResponseWriter, r *http.Request) {
 	if !isMultipart {
 		req.Body, err = ioutil.ReadAll(r.Body)
 		if err != nil {
+			var tooLarge *http.MaxBytesError
+			if matchedHook.AnsibleJobs != nil && errors.As(err, &tooLarge) {
+				http.Error(w, "Ansible request body exceeds 1 MiB.", http.StatusRequestEntityTooLarge)
+				return
+			}
 			log.Printf("[%s] error reading the request body: %+v\n", req.ID, err)
 		}
 	}
@@ -410,6 +476,11 @@ func hookHandler(w http.ResponseWriter, r *http.Request) {
 	case isMultipart:
 		err = r.ParseMultipartForm(*maxMultipartMem)
 		if err != nil {
+			var tooLarge *http.MaxBytesError
+			if matchedHook.AnsibleJobs != nil && errors.As(err, &tooLarge) {
+				http.Error(w, "Ansible request body exceeds 1 MiB.", http.StatusRequestEntityTooLarge)
+				return
+			}
 			msg := fmt.Sprintf("[%s] error parsing multipart form: %+v\n", req.ID, err)
 			log.Println(msg)
 			w.WriteHeader(http.StatusInternalServerError)
@@ -486,8 +557,8 @@ func hookHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// handle hook
-	errors := matchedHook.ParseJSONParameters(req)
-	for _, err := range errors {
+	parseErrors := matchedHook.ParseJSONParameters(req)
+	for _, err := range parseErrors {
 		log.Printf("[%s] error parsing JSON parameters: %s\n", req.ID, err)
 	}
 
@@ -518,6 +589,24 @@ func hookHandler(w http.ResponseWriter, r *http.Request) {
 
 		for _, responseHeader := range matchedHook.ResponseHeaders {
 			w.Header().Set(responseHeader.Name, responseHeader.Value)
+		}
+
+		if matchedHook.AnsibleJobs != nil {
+			delete(req.Headers, "Authorization")
+			req.RawRequest = &http.Request{Method: r.Method, RemoteAddr: r.RemoteAddr}
+			job, err := ansibleJobs.submit(matchedHook, req, selection)
+			if err != nil {
+				if errors.Is(err, errAnsibleQueueFull) {
+					http.Error(w, "Ansible job queue is full.", http.StatusServiceUnavailable)
+				} else {
+					log.Printf("[%s] could not create Ansible job", req.ID)
+					http.Error(w, "Could not create Ansible job.", http.StatusInternalServerError)
+				}
+				return
+			}
+			w.Header().Set("Location", ansibleStatusRoute()+"/"+job.ID)
+			writeAnsibleJob(w, http.StatusAccepted, job)
+			return
 		}
 
 		if matchedHook.CaptureCommandOutput {
@@ -554,6 +643,8 @@ func hookHandler(w http.ResponseWriter, r *http.Request) {
 	// Check if a return code is configured for the hook
 	if matchedHook.TriggerRuleMismatchHttpResponseCode != 0 {
 		writeHttpResponseCode(w, req.ID, matchedHook.ID, matchedHook.TriggerRuleMismatchHttpResponseCode)
+	} else if matchedHook.AnsibleJobs != nil {
+		w.WriteHeader(http.StatusForbidden)
 	}
 
 	// if none of the hooks got triggered
@@ -562,8 +653,23 @@ func hookHandler(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprint(w, "Hook rules were not satisfied.")
 }
 
-func handleHook(h *hook.Hook, r *hook.Request) (string, error) {
-	var errors []error
+func newHookCommand(ctx context.Context, h *hook.Hook, r *hook.Request, limit string) (*exec.Cmd, error) {
+	if h.ExecutePlaybook != "" {
+		var args []string
+		if h.AnsibleInventory != "" {
+			args = append(args, "--inventory="+h.AnsibleInventory)
+		}
+		if limit != "" {
+			args = append(args, "--limit="+limit)
+		}
+		args = append(args, "--", h.ExecutePlaybook)
+		cmd := exec.CommandContext(ctx, "ansible-playbook", args...)
+		if cmd.Err != nil {
+			return nil, cmd.Err
+		}
+		configureAnsibleProcess(cmd)
+		return cmd, nil
+	}
 
 	// check the command exists
 	var lookpath string
@@ -583,19 +689,35 @@ func handleHook(h *hook.Hook, r *hook.Request) (string, error) {
 			log.Printf("[%s] use 'pass-arguments-to-command' to specify args for '%s'", r.ID, s)
 		}
 
-		return "", err
+		return nil, err
 	}
 
 	cmd := exec.Command(cmdPath)
-	cmd.Dir = h.CommandWorkingDirectory
-
-	cmd.Args, errors = h.ExtractCommandArguments(r)
+	args, errors := h.ExtractCommandArguments(r)
+	cmd.Args = args
 	for _, err := range errors {
 		log.Printf("[%s] error extracting command arguments: %s\n", r.ID, err)
 	}
+	return cmd, nil
+}
 
-	var envs []string
-	envs, errors = h.ExtractCommandArgumentsForEnv(r)
+func handleHook(h *hook.Hook, r *hook.Request) (string, error) {
+	return runHook(context.Background(), h, r, "")
+}
+
+func runHook(ctx context.Context, h *hook.Hook, r *hook.Request, limit string) (string, error) {
+	usesAnsible := h.RunsAnsible()
+	started := time.Now()
+	cmd, err := newHookCommand(ctx, h, r, limit)
+	if err != nil {
+		if usesAnsible && h.AnsibleJobs == nil {
+			log.Printf("[%s] could not start Ansible hook %q", r.ID, h.ID)
+		}
+		return "", err
+	}
+	cmd.Dir = h.CommandWorkingDirectory
+
+	envs, errors := h.ExtractCommandArgumentsForEnv(r)
 
 	for _, err := range errors {
 		log.Printf("[%s] error extracting command arguments for environment: %s\n", r.ID, err)
@@ -613,8 +735,13 @@ func handleHook(h *hook.Hook, r *hook.Request) (string, error) {
 			log.Printf("[%s] error creating temp file [%s]", r.ID, err)
 			continue
 		}
-		log.Printf("[%s] writing env %s file %s", r.ID, files[i].EnvName, tmpfile.Name())
+		defer func() {
+			if err := os.Remove(tmpfile.Name()); err != nil {
+				log.Printf("[%s] could not remove hook temporary file", r.ID)
+			}
+		}()
 		if _, err := tmpfile.Write(files[i].Data); err != nil {
+			tmpfile.Close()
 			log.Printf("[%s] error writing file %s [%s]", r.ID, tmpfile.Name(), err)
 			continue
 		}
@@ -623,13 +750,38 @@ func handleHook(h *hook.Hook, r *hook.Request) (string, error) {
 			continue
 		}
 
-		files[i].File = tmpfile
-		envs = append(envs, files[i].EnvName+"="+tmpfile.Name())
+		name, err := filepath.Abs(tmpfile.Name())
+		if err != nil {
+			log.Printf("[%s] could not resolve hook temporary file path", r.ID)
+			continue
+		}
+		envs = append(envs, files[i].EnvName+"="+name)
 	}
 
-	cmd.Env = append(os.Environ(), envs...)
+	processEnv := os.Environ()
+	if h.AnsibleJobs != nil {
+		processEnv = ansibleProcessEnvironment(processEnv, h.AnsibleJobs)
+	}
+	cmd.Env = append(processEnv, envs...)
 
-	log.Printf("[%s] executing %s (%s) with arguments %q and environment %s using %s as cwd\n", r.ID, h.ExecuteCommand, cmd.Path, cmd.Args, envs, cmd.Dir)
+	if usesAnsible {
+		var out []byte
+		if h.AnsibleJobs == nil && h.CaptureCommandOutput {
+			out, err = cmd.CombinedOutput()
+		} else {
+			err = cmd.Run()
+		}
+		if h.AnsibleJobs == nil {
+			exitCode := -1
+			if cmd.ProcessState != nil {
+				exitCode = cmd.ProcessState.ExitCode()
+			}
+			log.Printf("[%s] Ansible hook %q exit_code=%d duration=%s", r.ID, h.ID, exitCode, time.Since(started))
+		}
+		return string(out), err
+	}
+
+	log.Printf("[%s] executing %s (%s) with arguments %q and environment %s using %s as cwd\n", r.ID, cmd.Args[0], cmd.Path, cmd.Args, envs, cmd.Dir)
 
 	out, err := cmd.CombinedOutput()
 
@@ -637,16 +789,6 @@ func handleHook(h *hook.Hook, r *hook.Request) (string, error) {
 
 	if err != nil {
 		log.Printf("[%s] error occurred: %+v\n", r.ID, err)
-	}
-
-	for i := range files {
-		if files[i].File != nil {
-			log.Printf("[%s] removing file %s\n", r.ID, files[i].File.Name())
-			err := os.Remove(files[i].File.Name())
-			if err != nil {
-				log.Printf("[%s] error removing file %s [%s]", r.ID, files[i].File.Name(), err)
-			}
-		}
 	}
 
 	log.Printf("[%s] finished handling %s\n", r.ID, h.ID)
@@ -675,6 +817,11 @@ func reloadHooks(hooksFilePath string) {
 	if err != nil {
 		log.Printf("couldn't load hooks from file! %+v\n", err)
 	} else {
+		hooksMu.Lock()
+		defer hooksMu.Unlock()
+		if _, loaded := loadedHooksFromFiles[hooksFilePath]; !loaded {
+			return
+		}
 		seenHooksIds := make(map[string]bool)
 
 		log.Printf("found %d hook(s) in file\n", len(hooksInFile))
@@ -689,7 +836,7 @@ func reloadHooks(hooksFilePath string) {
 				}
 			}
 
-			if (matchLoadedHook(hook.ID) != nil && !wasHookIDAlreadyLoaded) || seenHooksIds[hook.ID] {
+			if (matchLoadedHookLocked(hook.ID) != nil && !wasHookIDAlreadyLoaded) || seenHooksIds[hook.ID] {
 				log.Printf("error: hook with the id %s has already been loaded!\nplease check your hooks file for duplicate hooks ids!", hook.ID)
 				log.Println("reverting hooks back to the previous configuration")
 				return
@@ -704,12 +851,16 @@ func reloadHooks(hooksFilePath string) {
 }
 
 func reloadAllHooks() {
-	for _, hooksFilePath := range hooksFiles {
+	hooksMu.RLock()
+	files := append(hook.HooksFiles(nil), hooksFiles...)
+	hooksMu.RUnlock()
+	for _, hooksFilePath := range files {
 		reloadHooks(hooksFilePath)
 	}
 }
 
 func removeHooks(hooksFilePath string) {
+	hooksMu.Lock()
 	for _, hook := range loadedHooksFromFiles[hooksFilePath] {
 		log.Printf("\tremoving: %s\n", hook.ID)
 	}
@@ -726,6 +877,7 @@ func removeHooks(hooksFilePath string) {
 	removedHooksCount := len(loadedHooksFromFiles[hooksFilePath])
 
 	delete(loadedHooksFromFiles, hooksFilePath)
+	hooksMu.Unlock()
 
 	log.Printf("removed %d hook(s) that were loaded from file %s\n", removedHooksCount, hooksFilePath)
 

@@ -566,6 +566,9 @@ func (h *HooksFiles) Set(value string) error {
 type Hook struct {
 	ID                                  string          `json:"id,omitempty"`
 	ExecuteCommand                      string          `json:"execute-command,omitempty"`
+	ExecutePlaybook                     string          `json:"execute-playbook,omitempty"`
+	AnsibleInventory                    string          `json:"ansible-inventory,omitempty"`
+	AnsibleJobs                         *AnsibleJobs    `json:"ansible-jobs,omitempty"`
 	CommandWorkingDirectory             string          `json:"command-working-directory,omitempty"`
 	ResponseMessage                     string          `json:"response-message,omitempty"`
 	ResponseHeaders                     ResponseHeaders `json:"response-headers,omitempty"`
@@ -693,7 +696,6 @@ func (h *Hook) ExtractCommandArgumentsForEnv(r *Request) ([]string, []error) {
 
 // FileParameter describes a pass-file-to-command instance to be stored as file
 type FileParameter struct {
-	File    *os.File
 	EnvName string
 	Data    []byte
 }
@@ -711,10 +713,10 @@ func (h *Hook) ExtractCommandArgumentsForFile(r *Request) ([]FileParameter, []er
 			continue
 		}
 
-		if h.PassFileToCommand[i].EnvName == "" {
-			// if no environment-variable name is set, fall-back on the name
-			log.Printf("no ENVVAR name specified, falling back to [%s]", EnvNamespace+strings.ToUpper(h.PassFileToCommand[i].Name))
-			h.PassFileToCommand[i].EnvName = EnvNamespace + strings.ToUpper(h.PassFileToCommand[i].Name)
+		envName := h.PassFileToCommand[i].EnvName
+		if envName == "" {
+			envName = EnvNamespace + strings.ToUpper(h.PassFileToCommand[i].Name)
+			log.Printf("no ENVVAR name specified, falling back to [%s]", envName)
 		}
 
 		var fileContent []byte
@@ -728,7 +730,7 @@ func (h *Hook) ExtractCommandArgumentsForFile(r *Request) ([]FileParameter, []er
 			fileContent = []byte(arg)
 		}
 
-		args = append(args, FileParameter{EnvName: h.PassFileToCommand[i].EnvName, Data: fileContent})
+		args = append(args, FileParameter{EnvName: envName, Data: fileContent})
 	}
 
 	if len(errors) > 0 {
@@ -778,7 +780,19 @@ func (h *Hooks) LoadFromFile(path string, asTemplate bool) error {
 		file = buf.Bytes()
 	}
 
-	return yaml.Unmarshal(file, h)
+	var hooks Hooks
+	if err := yaml.Unmarshal(file, &hooks); err != nil {
+		return err
+	}
+
+	for _, hook := range hooks {
+		if err := hook.validateAnsible(); err != nil {
+			return fmt.Errorf("hook %q: %w", hook.ID, err)
+		}
+	}
+
+	*h = hooks
+	return nil
 }
 
 // Append appends hooks unless the new hooks contain a hook with an ID that already exists

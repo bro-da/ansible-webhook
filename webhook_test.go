@@ -68,6 +68,42 @@ func TestStaticParams(t *testing.T) {
 	}
 }
 
+func TestAnsibleHook(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires a POSIX shell for the test executable")
+	}
+
+	binDir := t.TempDir()
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	executable := filepath.Join(binDir, "ansible-playbook")
+	if err := os.WriteFile(executable, []byte("#!/bin/sh\nprintf '%s\\n' \"$@\" \"$HOOK_REVISION\"\ntest -f playbook-marker\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	workDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(workDir, "playbook-marker"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	h := &hook.Hook{
+		ExecutePlaybook:         "deploy test.yml",
+		AnsibleInventory:        "local inventory.ini",
+		CommandWorkingDirectory: workDir,
+		CaptureCommandOutput:    true,
+		PassEnvironmentToCommand: []hook.Argument{
+			{Source: "payload", Name: "revision", EnvName: "HOOK_REVISION"},
+		},
+	}
+	r := &hook.Request{Payload: map[string]interface{}{"revision": "example revision"}}
+	out, err := handleHook(h, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "--inventory=local inventory.ini\n--\ndeploy test.yml\nexample revision\n"
+	if out != want {
+		t.Fatalf("playbook output = %q, want %q", out, want)
+	}
+}
+
 func TestWebhook(t *testing.T) {
 	hookecho, cleanupHookecho := buildHookecho(t)
 	defer cleanupHookecho()

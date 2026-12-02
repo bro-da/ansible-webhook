@@ -34,7 +34,13 @@ func Dumper(w io.Writer) func(http.Handler) http.Handler {
 
 			// Dump request
 
-			bd, err := httputil.DumpRequest(r, true)
+			request := r.WithContext(r.Context())
+			request.Header = r.Header.Clone()
+			if request.Header.Get("Authorization") != "" {
+				request.Header.Set("Authorization", "[redacted]")
+			}
+			bd, err := httputil.DumpRequest(request, true)
+			r.Body = request.Body
 			if err != nil {
 				buf.WriteString(fmt.Sprintf("[%s] Error dumping request for debugging: %s\n", rid, err))
 			}
