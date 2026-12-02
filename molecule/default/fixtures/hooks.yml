@@ -1,0 +1,14 @@
+---
+- id: verify
+  execute-playbook: verify.yml
+  ansible-inventory: inventory.ini
+  ansible-jobs:
+    timeout: 1m
+    targets:
+      local:
+        limit: local
+        secret-env: WEBHOOK_TEST_TOKEN
+  pass-environment-to-command:
+    - source: payload
+      name: revision
+      envname: HOOK_REVISION

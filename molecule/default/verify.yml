@@ -1,0 +1,109 @@
+---
+- name: Verify the container and Ansible jobs
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - vars.yml
+  vars:
+    container: "{{ lookup('ansible.builtin.file', container_id_file) }}"
+  tasks:
+    - name: Resolve the loopback port
+      ansible.builtin.command:
+        argv: [docker, port, "{{ container }}", 9000/tcp]
+      register: published_port
+      changed_when: false
+
+    - name: Set the local webhook URL
+      ansible.builtin.set_fact:
+        webhook_url: "http://{{ published_port.stdout }}"
+
+    - name: Wait for the service to respond
+      ansible.builtin.uri:
+        url: "{{ webhook_url }}/"
+        use_proxy: false
+      register: health
+      until: health.status == 200
+      retries: 15
+      delay: 1
+
+    - name: Check the runtime UID
+      ansible.builtin.command:
+        argv: [docker, exec, "{{ container }}", id, -u]
+      register: runtime_uid
+      changed_when: false
+      failed_when: runtime_uid.stdout != '10001'
+
+    - name: Reject a delivery without the target token
+      ansible.builtin.uri:
+        url: "{{ webhook_url }}/hooks/verify?target=local"
+        method: POST
+        body_format: json
+        body:
+          revision: unauthorized
+        status_code: 401
+        use_proxy: false
+
+    - name: Verify that a rejected delivery left no deployment state
+      ansible.builtin.command:
+        argv: [docker, exec, "{{ container }}", test, "!", -e, /ansible/revision]
+      changed_when: false
+
+    - name: Run a deployment with Vault variables
+      ansible.builtin.include_tasks: run-job.yml
+      vars:
+        job_payload: {revision: release-42}
+        expected_status: succeeded
+        expected_exit_code: 0
+
+    - name: Read deployment state
+      ansible.builtin.command:
+        argv: [docker, exec, "{{ container }}", cat, /ansible/revision]
+      register: revision
+      changed_when: false
+      failed_when: revision.stdout != 'release-42'
+
+    - name: Record the deployed file identity and modification time
+      ansible.builtin.command:
+        argv: [docker, exec, "{{ container }}", stat, "--format=%i:%y", /ansible/revision]
+      register: first_revision
+      changed_when: false
+
+    - name: Repeat the same deployment
+      ansible.builtin.include_tasks: run-job.yml
+      vars:
+        job_payload: {revision: release-42}
+        expected_status: succeeded
+        expected_exit_code: 0
+
+    - name: Verify that the second run left the existing file intact
+      ansible.builtin.command:
+        argv: [docker, exec, "{{ container }}", stat, "--format=%i:%y", /ansible/revision]
+      register: second_revision
+      changed_when: false
+      failed_when: second_revision.stdout != first_revision.stdout
+
+    - name: Check that a playbook failure is recorded
+      ansible.builtin.include_tasks: run-job.yml
+      vars:
+        job_payload: {}
+        expected_status: failed
+        expected_exit_code: 2
+
+    - name: Read container logs
+      ansible.builtin.command:
+        argv: [docker, logs, "{{ container }}"]
+      register: container_logs
+      changed_when: false
+      no_log: true
+
+    - name: Verify that credentials stayed out of container logs
+      ansible.builtin.assert:
+        that:
+          - item not in container_logs.stdout
+          - item not in container_logs.stderr
+      loop:
+        - "{{ test_token }}"
+        - "{{ test_vault_password }}"
+        - "{{ test_vault_entry }}"
+      no_log: true

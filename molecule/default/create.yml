@@ -1,0 +1,74 @@
+---
+- name: Create the webhook test container
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - vars.yml
+  tasks:
+    - name: Build the image under test
+      ansible.builtin.command:
+        argv: [docker, build, --tag, "{{ test_image }}", "{{ lookup('ansible.builtin.env', 'MOLECULE_PROJECT_DIRECTORY') }}"]
+      when: not lookup('ansible.builtin.env', 'WEBHOOK_TEST_IMAGE')
+      changed_when: true
+
+    - name: Write a test Vault password
+      ansible.builtin.copy:
+        dest: "{{ vault_password_file }}"
+        content: "{{ test_vault_password }}\n"
+        mode: "0600"
+      no_log: true
+
+    - name: Encrypt the test Vault variable
+      ansible.builtin.command:
+        argv: [ansible-vault, encrypt_string, --vault-password-file, "{{ vault_password_file }}", --stdin-name, vault_proof]
+        stdin: "{{ test_vault_entry }}"
+        stdin_add_newline: false
+      register: encrypted_fixture
+      changed_when: false
+      no_log: true
+
+    - name: Stage readable fixture files for the container
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/fixtures/"
+        dest: "{{ fixture_directory }}/"
+        directory_mode: "0700"
+        mode: "0644"
+
+    - name: Save the encrypted variables file
+      ansible.builtin.copy:
+        dest: "{{ fixture_directory }}/vault.yml"
+        content: "{{ encrypted_fixture.stdout }}\n"
+        mode: "0644"
+      no_log: true
+
+    - name: Allocate a container and a loopback port
+      ansible.builtin.command:
+        argv: [docker, create, --cidfile, "{{ container_id_file }}", --publish, "127.0.0.1::9000", --env, WEBHOOK_TEST_TOKEN, "{{ test_image }}"]
+      environment:
+        WEBHOOK_TEST_TOKEN: "{{ test_token }}"
+      changed_when: true
+      register: container
+
+    - name: Copy fixture files into the container
+      ansible.builtin.command:
+        argv: [docker, cp, "{{ fixture_directory }}/{{ item.source }}", "{{ container.stdout }}:{{ item.destination }}"]
+      loop:
+        - {source: hooks.yml, destination: /etc/ansible-webhook/hooks.yaml}
+        - {source: verify.yml, destination: /ansible/verify.yml}
+        - {source: inventory.ini, destination: /ansible/inventory.ini}
+        - {source: ansible.cfg, destination: /ansible/ansible.cfg}
+        - {source: vault.yml, destination: /ansible/vault.yml}
+      changed_when: true
+
+    - name: Start the webhook process
+      ansible.builtin.command:
+        argv: [docker, start, "{{ container.stdout }}"]
+      changed_when: true
+
+    - name: Install the test password for the runtime user
+      ansible.builtin.command:
+        argv: [docker, exec, --interactive, "{{ container.stdout }}", sh, -c, "umask 077 && cat > /ansible/.vault-password"]
+        stdin: "{{ test_vault_password }}"
+      changed_when: true
+      no_log: true

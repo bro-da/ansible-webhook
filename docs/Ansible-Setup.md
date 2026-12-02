@@ -190,3 +190,54 @@ ansible-playbook -i inventory.ini --limit local --list-hosts verify.yml
 | POST returns `503` | All 128 job records are occupied by unfinished work. Wait for a job to finish before submitting again. |
 | Status GET returns `404` | Check the exact `Location` path. The job may have expired, been evicted, or been lost on restart. |
 | Job fails or reports no exit code | Verify that the service can find `ansible-playbook`, read the inventory and playbook paths, and reach the expected hosts. |
+
+## Run the container
+
+GitHub Actions builds the image and runs the Molecule scenario. Successful
+runs on `main` publish the tested image to GitHub Container Registry with
+the `latest` tag and a `sha-<full-commit-sha>` tag.
+
+From the demo directory above, use the same hook configuration, inventory,
+playbook, and exported token:
+
+```sh
+. ./webhook.env
+docker pull ghcr.io/bro-da/ansible-webhook:latest
+docker run --rm --name ansible-webhook \
+  --publish 127.0.0.1:9000:9000 \
+  --env WEBHOOK_LOCAL_TOKEN \
+  --mount "type=bind,source=$PWD,target=/ansible,readonly" \
+  --mount "type=bind,source=$PWD/hooks.yaml,target=/etc/ansible-webhook/hooks.yaml,readonly" \
+  ghcr.io/bro-da/ansible-webhook:latest
+```
+
+If the package requires authentication, sign in to `ghcr.io` with an account
+that has package read access before pulling. Stop any local webhook process
+using port 9000 before starting the container.
+
+The container runs as UID and GID `10001`. Grant that account read access
+to the mounted configuration, playbooks, and inventory. Mount SSH or Vault
+credentials separately with restrictive permissions and reference their
+container paths in the Ansible configuration. For playbooks that write
+artifacts on the controller, mount a writable directory owned by that UID.
+If you use `pass-file-to-command`, its temporary file directory also needs
+to be writable by that account.
+
+## Run the Molecule scenario
+
+From the repository root, use Docker and Python 3.12:
+
+```sh
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install -r molecule/requirements.txt
+molecule test
+```
+
+Molecule builds the image, starts a test container on a random loopback port,
+and cleans up the container afterward. It checks the runtime user, rejects
+unauthenticated submissions and status requests, and runs a real playbook
+that loads encrypted Vault variables. It also verifies idempotence, failure
+reporting, and that test secrets stay out of job responses and container logs.
+To test a specific image already available to Docker, set
+`WEBHOOK_TEST_IMAGE` to its tag before running `molecule test`.

@@ -1,0 +1,8 @@
+---
+container_id_file: "{{ lookup('ansible.builtin.env', 'MOLECULE_EPHEMERAL_DIRECTORY') }}/container-id"
+vault_password_file: "{{ lookup('ansible.builtin.env', 'MOLECULE_EPHEMERAL_DIRECTORY') }}/vault-password"
+fixture_directory: "{{ lookup('ansible.builtin.env', 'MOLECULE_EPHEMERAL_DIRECTORY') }}/fixtures"
+test_image: "{{ lookup('ansible.builtin.env', 'WEBHOOK_TEST_IMAGE', default='ansible-webhook:molecule') }}"
+test_token: "molecule-webhook-test-token"
+test_vault_password: "molecule-vault-test-password"
+test_vault_entry: "molecule-vault-proof"

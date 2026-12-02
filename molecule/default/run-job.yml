@@ -1,0 +1,48 @@
+---
+- name: Submit an authenticated Ansible job
+  ansible.builtin.uri:
+    url: "{{ webhook_url }}/hooks/verify?target=local"
+    method: POST
+    headers:
+      Authorization: "Bearer {{ test_token }}"
+    body_format: json
+    body: "{{ job_payload }}"
+    status_code: 202
+    use_proxy: false
+  register: submission
+
+- name: Check the job URL and initial state
+  ansible.builtin.assert:
+    that:
+      - submission.json.status == 'queued'
+      - submission.location == webhook_url ~ '/hooks/_ansible/jobs/' ~ submission.json.id
+
+- name: Reject an unauthenticated job status lookup
+  ansible.builtin.uri:
+    url: "{{ submission.location }}"
+    status_code: 401
+    use_proxy: false
+
+- name: Wait for a terminal job state
+  ansible.builtin.uri:
+    url: "{{ submission.location }}"
+    headers:
+      Authorization: "Bearer {{ test_token }}"
+    return_content: true
+    use_proxy: false
+  register: job
+  until: job.json.status in ['succeeded', 'failed', 'timed-out']
+  retries: 35
+  delay: 2
+
+- name: Verify the job result and response privacy
+  ansible.builtin.assert:
+    that:
+      - job.json.status == expected_status
+      - job.json.exit_code == expected_exit_code
+      - job.json.target == 'local'
+      - job.json.id == submission.json.id
+      - test_token not in job.content
+      - test_vault_password not in job.content
+      - test_vault_entry not in job.content
+      - "'PLAY RECAP' not in job.content"

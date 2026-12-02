@@ -1,0 +1,10 @@
+**
+!*.go
+!go.mod
+!go.sum
+!LICENSE
+!internal/
+!internal/**
+!vendor/
+!vendor/**
+**/*_test.go

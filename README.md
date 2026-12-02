@@ -9,6 +9,8 @@ the status URL returned when a job is submitted.
   installation, inventory, tokens, a localhost example, and troubleshooting.
 - [Hook configuration reference](docs/Hook-Definition.md) covers the fixed
   playbook and queued job modes, alongside the upstream command hooks.
+- [Container setup and Molecule tests](docs/Ansible-Setup.md#run-the-container)
+  cover running the GHCR image and testing it locally.
 
 ## Upstream webhook ![build-status][badge]
 

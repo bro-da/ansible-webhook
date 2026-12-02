@@ -1,0 +1,75 @@
+name: Container
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: container-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: molecule/requirements.txt
+
+      - name: Install Molecule and Ansible
+        run: python -m pip install -r molecule/requirements.txt
+
+      - name: Build and test the container
+        run: molecule test
+
+      - name: Export the tested image
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        run: docker save ansible-webhook:molecule | gzip > "${RUNNER_TEMP}/ansible-webhook.tar.gz"
+
+      - uses: actions/upload-artifact@v7
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        with:
+          name: tested-image
+          path: ${{ runner.temp }}/ansible-webhook.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  publish:
+    needs: test-image
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      packages: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: tested-image
+          path: ${{ runner.temp }}
+
+      - name: Load the tested image
+        run: docker load --input "${RUNNER_TEMP}/ansible-webhook.tar.gz"
+
+      - name: Publish to GitHub Container Registry
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker tag ansible-webhook:molecule "${image}:sha-${GITHUB_SHA}"
+          docker tag ansible-webhook:molecule "${image}:latest"
+          docker push "${image}:sha-${GITHUB_SHA}"
+          docker push "${image}:latest"

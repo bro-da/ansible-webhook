@@ -1,0 +1,2 @@
+ansible-core==2.20.12
+molecule==25.12.0

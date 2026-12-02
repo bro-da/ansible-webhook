@@ -1,0 +1,17 @@
+---
+dependency:
+  name: galaxy
+  enabled: false
+
+ansible:
+  playbooks:
+    create: create.yml
+    verify: verify.yml
+    destroy: destroy.yml
+
+scenario:
+  test_sequence:
+    - destroy
+    - create
+    - verify
+    - destroy

@@ -1,0 +1,31 @@
+---
+- name: Remove Molecule resources
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - vars.yml
+  tasks:
+    - name: Read the container ID file
+      ansible.builtin.stat:
+        path: "{{ container_id_file }}"
+      register: container_id
+
+    - name: Remove the scenario container
+      when: container_id.stat.exists
+      vars:
+        container: "{{ lookup('ansible.builtin.file', container_id_file) }}"
+      ansible.builtin.command:
+        argv: [docker, rm, --force, "{{ container }}"]
+      register: removal
+      changed_when: removal.rc == 0
+      failed_when: removal.rc != 0 and 'No such container' not in removal.stderr
+
+    - name: Remove scenario state
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - "{{ container_id_file }}"
+        - "{{ vault_password_file }}"
+        - "{{ fixture_directory }}"

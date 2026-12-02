@@ -1,0 +1,23 @@
+---
+- name: Apply a revision inside the test container
+  hosts: local
+  gather_facts: false
+  vars_files:
+    - vault.yml
+  vars:
+    revision: "{{ lookup('ansible.builtin.env', 'HOOK_REVISION') }}"
+  tasks:
+    - name: Verify the vaulted value
+      ansible.builtin.assert:
+        that: vault_proof == 'molecule-vault-proof'
+      no_log: true
+
+    - name: Require a revision
+      ansible.builtin.assert:
+        that: revision | length > 0
+
+    - name: Record the deployed revision
+      ansible.builtin.copy:
+        dest: /ansible/revision
+        content: "{{ revision }}\n"
+        mode: "0600"
