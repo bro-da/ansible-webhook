@@ -8,7 +8,7 @@ that returns output in the HTTP response.
 ## Install the controller tools
 
 Use a machine that can run the Ansible control node, such as Linux or
-macOS. Install Git, Go 1.22 or later, Python with virtual environment support,
+macOS. Install Git, Go 1.26 or later, Python with virtual environment support,
 curl, and OpenSSL. Use a Python version supported by your chosen
 `ansible-core` release. Both webhook and `ansible-playbook` run on this machine.
 
@@ -164,8 +164,9 @@ The timeout defaults to 30 minutes and starts when the job runs. A terminal
 job releases its queue. On Unix, a timeout terminates the local Ansible
 process group. Cancellation of remote work depends on the task and connection.
 
-Queues and job records are in memory. A restart clears queued jobs and status
-history. The process retains up to 128 records and discards finished records
+Bearer-authenticated queues and their job records are in memory. A restart
+clears that state. Signed GitHub jobs use the SQLite delivery store described
+below. The process retains up to 128 records and discards finished records
 after one hour or when space is needed for new submissions. Each managed job
 request body can be up to 1 MiB.
 
@@ -241,3 +242,74 @@ that loads encrypted Vault variables. It also verifies idempotence, failure
 reporting, and that test secrets stay out of job responses and container logs.
 To test a specific image already available to Docker, set
 `WEBHOOK_TEST_IMAGE` to its tag before running `molecule test`.
+
+## Accept signed GitHub pushes as queued jobs
+
+Give each GitHub webhook endpoint its own signing secret and configure
+GitHub to send JSON push events. The server picks the playbook and target
+from the hook configuration. The signature covers the raw body, and the
+hook checks the repository and branch in that signed body.
+
+```yaml
+- id: github-production
+  ansible-inventory: inventory.ini
+  ansible-jobs:
+    playbooks:
+      release: deploy-production.yml
+    targets:
+      production:
+        limit: production
+        secret-env: PRODUCTION_STATUS_TOKEN
+        playbooks: [release]
+    github:
+      secret-env: GITHUB_PRODUCTION_SIGNING_SECRET
+      repository: example/web
+      ref: refs/heads/main
+      target: production
+      playbook: release
+```
+
+Set both environment variables in the service. Use
+`GITHUB_PRODUCTION_SIGNING_SECRET` in the GitHub webhook settings and send
+deliveries to `/hooks/github-production`. Use `PRODUCTION_STATUS_TOKEN` as
+a bearer token to read job status. For staging, use a distinct hook ID,
+signing secret, status token, and deployment policy. Additional
+`trigger-rule` checks still apply.
+
+Start the service with `-ansible-state-db` pointing to a SQLite file in
+a writable, private directory. For Docker, persist the directory on a
+volume writable by UID and GID `10001` and add the flag, for example
+`-ansible-state-db /state/webhook.sqlite`. Run one webhook process per
+database, keep it on local storage, and preserve it across restarts.
+
+A new accepted GitHub delivery returns HTTP `202`. A redelivery or an
+identical signed body sent under a new delivery ID returns HTTP `200` and
+the original job ID and status URL. Reusing an accepted delivery ID with
+a different signed body returns `409`. The database stores delivery IDs,
+body hashes, and job metadata. It retains records across restarts.
+An accepted job with no recorded outcome at restart becomes `interrupted`.
+Investigate that deployment before resubmitting through an authorized
+path. Back up and retain the database to preserve replay protection.
+
+## Review and deploy an immutable image
+
+The Container workflow generates a CycloneDX SBOM and blocks publication
+when the image contains a high or critical vulnerability with an available
+fix. The publish job creates a build provenance attestation and records
+the exact `image@sha256:…` reference in its run summary. The SBOM is
+available as the `container-sbom` workflow artifact.
+
+Copy the reviewed digest reference from the workflow run into your
+production deployment configuration. For example, set `WEBHOOK_IMAGE`
+to that full reference and verify it before pulling with a GitHub CLI
+version that supports `gh attestation verify`:
+
+```sh
+gh attestation verify "oci://${WEBHOOK_IMAGE}" --repo bro-da/ansible-webhook \
+  --signer-workflow bro-da/ansible-webhook/.github/workflows/container.yml
+docker pull "${WEBHOOK_IMAGE}"
+```
+
+Use the same `WEBHOOK_IMAGE` reference in your container service definition
+or in place of the image tag in the Docker command above. Keep the
+configuration and SQLite state mounts when replacing the container.

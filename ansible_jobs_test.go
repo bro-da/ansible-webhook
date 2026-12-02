@@ -66,13 +66,16 @@ esac
       slow: slow playbook.yml
       quick: quick playbook.yml
       failure: failure playbook.yml
+      release: release playbook.yml
     targets:
       staging:
         limit: staging
         secret-env: WEBHOOK_TEST_STAGING_TOKEN
+        playbooks: [slow, quick, failure]
       production:
         limit: production
         secret-env: WEBHOOK_TEST_PRODUCTION_TOKEN
+        playbooks: [release]
   trigger-rule:
     match:
       type: value
@@ -127,6 +130,8 @@ esac
 	}{
 		{"?playbook=quick&target=staging", "", http.StatusUnauthorized},
 		{"?playbook=quick&target=production", staging, http.StatusUnauthorized},
+		{"?playbook=release&target=staging", staging, http.StatusForbidden},
+		{"?playbook=quick&target=production", production, http.StatusForbidden},
 		{"?playbook=../unlisted.yml&target=staging", staging, http.StatusBadRequest},
 		{"?playbook=quick&target=unknown", staging, http.StatusBadRequest},
 		{"?playbook=quick&target=staging&target=production", staging, http.StatusBadRequest},
@@ -248,7 +253,7 @@ func TestAnsibleJobQueueCapacityAndRetention(t *testing.T) {
 	h := &hook.Hook{ID: "deploy"}
 	r := &hook.Request{}
 	selection := ansibleSelection{target: hook.AnsibleTarget{Queue: queueName}}
-	if _, err := q.submit(h, r, selection); !errors.Is(err, errAnsibleQueueFull) {
+	if _, _, err := q.submit(h, r, selection, nil); !errors.Is(err, errAnsibleQueueFull) {
 		t.Fatalf("full queue error = %v, want %v", err, errAnsibleQueueFull)
 	}
 
@@ -257,7 +262,7 @@ func TestAnsibleJobQueueCapacityAndRetention(t *testing.T) {
 	recent := now.Add(-time.Minute)
 	q.jobs["job-0"] = &ansibleJob{ID: "job-0", Status: "succeeded", FinishedAt: &oldest}
 	q.jobs["job-1"] = &ansibleJob{ID: "job-1", Status: "succeeded", FinishedAt: &recent}
-	submitted, err := q.submit(h, r, selection)
+	submitted, _, err := q.submit(h, r, selection, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -301,7 +306,7 @@ func TestFixedAnsiblePlaybookSelection(t *testing.T) {
 			if ok != tt.wantOK {
 				t.Fatalf("selectAnsibleRun returned ok=%t, want %t", ok, tt.wantOK)
 			}
-			if ok && (selection.playbook != "fixed.yml" || selection.playbookAlias != "" || selection.target != target) {
+			if ok && (selection.playbook != "fixed.yml" || selection.playbookAlias != "" || selection.target.Limit != target.Limit || selection.target.Queue != target.Queue) {
 				t.Errorf("unexpected selection for fixed playbook: %+v", selection)
 			}
 		})

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io/ioutil"
 	"log"
+	"mime"
 	"net"
 	"net/http"
 	"os"
@@ -53,6 +54,7 @@ var (
 	maxMultipartMem    = flag.Int64("max-multipart-mem", 1<<20, "maximum memory in bytes for parsing multipart form data before disk caching")
 	httpMethods        = flag.String("http-methods", "", `set default allowed HTTP methods (ie. "POST"); separate methods with comma`)
 	pidPath            = flag.String("pidfile", "", "create PID file at the given path")
+	ansibleStateDB     = flag.String("ansible-state-db", "", "SQLite file for GitHub webhook delivery and Ansible job state")
 
 	responseHeaders hook.ResponseHeaders
 	hooksFiles      hook.HooksFiles
@@ -162,6 +164,16 @@ func main() {
 		}
 	}
 
+	if *ansibleStateDB != "" {
+		db, err := openAnsibleState(*ansibleStateDB)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Could not open Ansible state database: %v\n", err)
+			os.Exit(1)
+		}
+		ansibleJobs.db = db
+		defer db.Close()
+	}
+
 	if *logPath != "" {
 		file, err := os.OpenFile(*logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o666)
 		if err != nil {
@@ -218,6 +230,10 @@ func main() {
 		if err != nil {
 			log.Printf("couldn't load hooks from file! %+v\n", err)
 		} else {
+			if err := validateGitHubHooks(hooksFilePath, newHooks); err != nil {
+				log.SetOutput(os.Stderr)
+				log.Fatal(err)
+			}
 			log.Printf("found %d hook(s) in file\n", len(newHooks))
 
 			for _, hook := range newHooks {
@@ -374,7 +390,10 @@ func hookHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var selection ansibleSelection
+	var github *hook.GitHubDelivery
+	var delivery *githubDelivery
 	if matchedHook.AnsibleJobs != nil {
+		github = matchedHook.AnsibleJobs.GitHub
 		if r.Method != http.MethodPost {
 			w.Header().Set("Allow", http.MethodPost)
 			w.WriteHeader(http.StatusMethodNotAllowed)
@@ -386,7 +405,11 @@ func hookHandler(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "Supply a configured Ansible playbook and target.", http.StatusBadRequest)
 			return
 		}
-		if !requireAnsibleToken(w, r, selection.target.SecretEnv) {
+		if github == nil && !requireAnsibleToken(w, r, selection.target.SecretEnv) {
+			return
+		}
+		if !selection.target.AllowsPlaybook(selection.playbookAlias) {
+			http.Error(w, "Playbook is not allowed for this target.", http.StatusForbidden)
 			return
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, ansibleBodyLimit)
@@ -436,6 +459,14 @@ func hookHandler(w http.ResponseWriter, r *http.Request) {
 	if len(matchedHook.IncomingPayloadContentType) != 0 {
 		req.ContentType = matchedHook.IncomingPayloadContentType
 	}
+	if github != nil {
+		mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+		if err != nil || mediaType != "application/json" {
+			http.Error(w, "GitHub deliveries must use application/json.", http.StatusUnsupportedMediaType)
+			return
+		}
+		req.ContentType = mediaType
+	}
 
 	isMultipart := strings.HasPrefix(req.ContentType, "multipart/form-data;")
 
@@ -447,8 +478,20 @@ func hookHandler(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, "Ansible request body exceeds 1 MiB.", http.StatusRequestEntityTooLarge)
 				return
 			}
+			if github != nil {
+				http.Error(w, "Could not read GitHub delivery.", http.StatusBadRequest)
+				return
+			}
 			log.Printf("[%s] error reading the request body: %+v\n", req.ID, err)
 		}
+	}
+	if github != nil {
+		verified, status := authenticateGitHubDelivery(r, req.Body, github)
+		if status != 0 {
+			http.Error(w, http.StatusText(status), status)
+			return
+		}
+		delivery = &verified
 	}
 
 	req.ParseHeaders(r.Header)
@@ -593,19 +636,30 @@ func hookHandler(w http.ResponseWriter, r *http.Request) {
 
 		if matchedHook.AnsibleJobs != nil {
 			delete(req.Headers, "Authorization")
+			if github != nil {
+				delete(req.Headers, "X-Hub-Signature")
+				delete(req.Headers, "X-Hub-Signature-256")
+			}
 			req.RawRequest = &http.Request{Method: r.Method, RemoteAddr: r.RemoteAddr}
-			job, err := ansibleJobs.submit(matchedHook, req, selection)
+			job, duplicate, err := ansibleJobs.submit(matchedHook, req, selection, delivery)
 			if err != nil {
-				if errors.Is(err, errAnsibleQueueFull) {
+				switch {
+				case errors.Is(err, errDeliveryConflict):
+					http.Error(w, "Delivery ID has a different signed payload.", http.StatusConflict)
+				case errors.Is(err, errAnsibleQueueFull):
 					http.Error(w, "Ansible job queue is full.", http.StatusServiceUnavailable)
-				} else {
-					log.Printf("[%s] could not create Ansible job", req.ID)
-					http.Error(w, "Could not create Ansible job.", http.StatusInternalServerError)
+				default:
+					log.Printf("[%s] could not create Ansible job: %v", req.ID, err)
+					http.Error(w, "Could not create Ansible job.", http.StatusServiceUnavailable)
 				}
 				return
 			}
 			w.Header().Set("Location", ansibleStatusRoute()+"/"+job.ID)
-			writeAnsibleJob(w, http.StatusAccepted, job)
+			status := http.StatusAccepted
+			if duplicate {
+				status = http.StatusOK
+			}
+			writeAnsibleJob(w, status, job)
 			return
 		}
 
@@ -759,7 +813,7 @@ func runHook(ctx context.Context, h *hook.Hook, r *hook.Request, limit string) (
 	}
 
 	processEnv := os.Environ()
-	if h.AnsibleJobs != nil {
+	if usesAnsible {
 		processEnv = ansibleProcessEnvironment(processEnv, h.AnsibleJobs)
 	}
 	cmd.Env = append(processEnv, envs...)
@@ -820,6 +874,10 @@ func reloadHooks(hooksFilePath string) {
 		hooksMu.Lock()
 		defer hooksMu.Unlock()
 		if _, loaded := loadedHooksFromFiles[hooksFilePath]; !loaded {
+			return
+		}
+		if err := validateGitHubHooks(hooksFilePath, hooksInFile); err != nil {
+			log.Printf("Could not reload hooks: %v", err)
 			return
 		}
 		seenHooksIds := make(map[string]bool)

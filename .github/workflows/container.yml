@@ -9,6 +9,10 @@ on:
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: bash
+
 concurrency:
   group: container-${{ github.ref }}
   cancel-in-progress: true
@@ -34,6 +38,29 @@ jobs:
       - name: Build and test the container
         run: molecule test
 
+      - name: Generate a CycloneDX SBOM
+        uses: aquasecurity/trivy-action@a9c7b0f06e461e9d4b4d1711f154ee024b8d7ab8 # v0.36.0
+        with:
+          image-ref: ansible-webhook:molecule
+          format: cyclonedx
+          output: ansible-webhook.cdx.json
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: container-sbom
+          path: ansible-webhook.cdx.json
+          if-no-files-found: error
+
+      - name: Block high and critical vulnerabilities with available fixes
+        uses: aquasecurity/trivy-action@a9c7b0f06e461e9d4b4d1711f154ee024b8d7ab8 # v0.36.0
+        with:
+          image-ref: ansible-webhook:molecule
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: '1'
+          skip-setup-trivy: true
+
       - name: Export the tested image
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         run: docker save ansible-webhook:molecule | gzip > "${RUNNER_TEMP}/ansible-webhook.tar.gz"
@@ -54,6 +81,8 @@ jobs:
     timeout-minutes: 15
     permissions:
       packages: write
+      attestations: write
+      id-token: write
     steps:
       - uses: actions/download-artifact@v7
         with:
@@ -64,12 +93,34 @@ jobs:
         run: docker load --input "${RUNNER_TEMP}/ansible-webhook.tar.gz"
 
       - name: Publish to GitHub Container Registry
+        id: image
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          commit_tag="${image}:sha-${GITHUB_SHA}"
           printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
-          docker tag ansible-webhook:molecule "${image}:sha-${GITHUB_SHA}"
-          docker tag ansible-webhook:molecule "${image}:latest"
-          docker push "${image}:sha-${GITHUB_SHA}"
-          docker push "${image}:latest"
+          docker tag ansible-webhook:molecule "$commit_tag"
+          if ! docker push "$commit_tag" | tee "$RUNNER_TEMP/push.log"; then
+            docker push "$commit_tag" | tee "$RUNNER_TEMP/push.log"
+          fi
+          digest=$(sed -nE 's/.*digest: (sha256:[0-9a-f]{64}).*/\1/p' "$RUNNER_TEMP/push.log")
+          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+          printf 'name=%s\ndigest=%s\n' "$image" "$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Attest build provenance for the image digest
+        uses: actions/attest-build-provenance@8beda2b7ed98355c0e97c0a63bec38ae472e66c4 # v4
+        with:
+          subject-name: ${{ steps.image.outputs.name }}
+          subject-digest: ${{ steps.image.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
+
+      - name: Publish the verified tag and record the production image reference
+        env:
+          IMAGE: ${{ steps.image.outputs.name }}
+          DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          docker tag ansible-webhook:molecule "${IMAGE}:latest"
+          docker push "${IMAGE}:latest"
+          printf 'Production image reference\n\n`%s@%s`\n' "$IMAGE" "$DIGEST" >> "$GITHUB_STEP_SUMMARY"

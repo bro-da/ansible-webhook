@@ -40,7 +40,7 @@ Everything else is the responsibility of the command's author.
 # Getting started
 ## Installation
 ### Building from source
-Install [Go](https://go.dev/doc/install) 1.22 or later and build this repository.
+Install [Go](https://go.dev/doc/install) 1.26 or later and build this repository.
 
 ```sh
 git clone https://github.com/bro-da/ansible-webhook.git

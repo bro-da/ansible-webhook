@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -53,6 +54,19 @@ func selectAnsibleRun(h *hook.Hook, r *http.Request) (ansibleSelection, bool) {
 		return selection, false
 	}
 	selection.playbook = h.ExecutePlaybook
+	if github := h.AnsibleJobs.GitHub; github != nil {
+		if query.Has("playbook") || query.Has("target") ||
+			len(r.Header.Values("X-Ansible-Playbook")) != 0 || len(r.Header.Values("X-Ansible-Target")) != 0 {
+			return selection, false
+		}
+		selection.playbookAlias = github.Playbook
+		if selection.playbook == "" {
+			selection.playbook = h.AnsibleJobs.Playbooks[github.Playbook]
+		}
+		selection.targetAlias = github.Target
+		selection.target = h.AnsibleJobs.Targets[github.Target]
+		return selection, selection.playbook != "" && selection.target.Limit != ""
+	}
 	if selection.playbook == "" {
 		selection.playbookAlias = selector(r, query, "playbook", "X-Ansible-Playbook")
 		selection.playbook = h.AnsibleJobs.Playbooks[selection.playbookAlias]
@@ -65,10 +79,26 @@ func selectAnsibleRun(h *hook.Hook, r *http.Request) (ansibleSelection, bool) {
 }
 
 func ansibleProcessEnvironment(env []string, config *hook.AnsibleJobs) []string {
-	secrets := make(map[string]bool, len(config.Targets))
-	for _, target := range config.Targets {
-		secrets[target.SecretEnv] = true
+	secrets := make(map[string]bool)
+	addSecrets := func(config *hook.AnsibleJobs) {
+		if config == nil {
+			return
+		}
+		for _, target := range config.Targets {
+			secrets[target.SecretEnv] = true
+		}
+		if config.GitHub != nil {
+			secrets[config.GitHub.SecretEnv] = true
+		}
 	}
+	addSecrets(config)
+	hooksMu.RLock()
+	for _, hooks := range loadedHooksFromFiles {
+		for _, h := range hooks {
+			addSecrets(h.AnsibleJobs)
+		}
+	}
+	hooksMu.RUnlock()
 	filtered := env[:0]
 	for _, entry := range env {
 		name, _, _ := strings.Cut(entry, "=")
@@ -111,12 +141,14 @@ type ansibleWork struct {
 	hook      *hook.Hook
 	request   *hook.Request
 	selection ansibleSelection
+	persist   bool
 }
 
 type ansibleJobQueue struct {
 	mu     sync.Mutex
 	jobs   map[string]*ansibleJob
 	queues map[string][]ansibleWork
+	db     *sql.DB
 }
 
 var ansibleJobs = ansibleJobQueue{
@@ -141,10 +173,20 @@ func (q *ansibleJobQueue) prune(now time.Time) *ansibleJob {
 
 var errAnsibleQueueFull = errors.New("Ansible job queue is full")
 
-func (q *ansibleJobQueue) submit(h *hook.Hook, r *hook.Request, selection ansibleSelection) (ansibleJob, error) {
+func (q *ansibleJobQueue) lookupJob(id string) (ansibleJob, error) {
+	if stored := q.jobs[id]; stored != nil {
+		return *stored, nil
+	}
+	if q.db != nil {
+		return loadGitHubJob(q.db, id)
+	}
+	return ansibleJob{}, nil
+}
+
+func (q *ansibleJobQueue) submit(h *hook.Hook, r *hook.Request, selection ansibleSelection, delivery *githubDelivery) (ansibleJob, bool, error) {
 	var random [16]byte
 	if _, err := rand.Read(random[:]); err != nil {
-		return ansibleJob{}, err
+		return ansibleJob{}, false, err
 	}
 	job := ansibleJob{
 		ID: hex.EncodeToString(random[:]), Hook: h.ID, Playbook: selection.playbookAlias,
@@ -155,21 +197,53 @@ func (q *ansibleJobQueue) submit(h *hook.Hook, r *hook.Request, selection ansibl
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	oldest := q.prune(job.QueuedAt)
+	if delivery != nil {
+		if q.db == nil {
+			return ansibleJob{}, false, errors.New("GitHub delivery store is unavailable")
+		}
+		id, err := findGitHubJob(q.db, h.ID, *delivery)
+		if err != nil {
+			return ansibleJob{}, false, err
+		}
+		if id != "" {
+			existing, err := q.lookupJob(id)
+			return existing, true, err
+		}
+	}
 	if len(q.jobs) >= ansibleJobLimit {
 		if oldest == nil {
-			return ansibleJob{}, errAnsibleQueueFull
+			return ansibleJob{}, false, errAnsibleQueueFull
 		}
+	}
+	if delivery != nil {
+		inserted, err := recordGitHubJob(q.db, job, *delivery)
+		if err != nil {
+			return ansibleJob{}, false, err
+		}
+		if !inserted {
+			id, err := findGitHubJob(q.db, h.ID, *delivery)
+			if err != nil {
+				return ansibleJob{}, false, err
+			}
+			if id == "" {
+				return ansibleJob{}, false, errors.New("could not reserve a unique job ID")
+			}
+			existing, err := q.lookupJob(id)
+			return existing, true, err
+		}
+	}
+	if len(q.jobs) >= ansibleJobLimit {
 		delete(q.jobs, oldest.ID)
 	}
 	stored := job
 	q.jobs[job.ID] = &stored
 	queue := selection.target.Queue
 	_, active := q.queues[queue]
-	q.queues[queue] = append(q.queues[queue], ansibleWork{&stored, h, r, selection})
+	q.queues[queue] = append(q.queues[queue], ansibleWork{&stored, h, r, selection, delivery != nil})
 	if !active {
 		go q.run(queue)
 	}
-	return job, nil
+	return job, false, nil
 }
 
 func (q *ansibleJobQueue) run(queue string) {
@@ -213,6 +287,11 @@ func (q *ansibleJobQueue) run(queue string) {
 		finished := time.Now().UTC()
 		q.mu.Lock()
 		work.job.Status, work.job.FinishedAt, work.job.ExitCode = status, &finished, exitCode
+		if work.persist {
+			if err := saveGitHubJob(q.db, *work.job); err != nil {
+				log.Printf("Could not persist status for Ansible job %s: %v", work.job.ID, err)
+			}
+		}
 		q.mu.Unlock()
 		if exitCode != nil {
 			log.Printf("Ansible job %s hook=%q target=%q status=%s exit_code=%d duration=%s", work.job.ID, h.ID, work.selection.targetAlias, status, *exitCode, finished.Sub(started))
@@ -251,11 +330,12 @@ func ansibleJobStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	ansibleJobs.mu.Lock()
 	ansibleJobs.prune(time.Now())
-	var job ansibleJob
-	if stored := ansibleJobs.jobs[mux.Vars(r)["ansibleJobID"]]; stored != nil {
-		job = *stored
-	}
+	job, err := ansibleJobs.lookupJob(mux.Vars(r)["ansibleJobID"])
 	ansibleJobs.mu.Unlock()
+	if err != nil {
+		http.Error(w, "Ansible job status is unavailable.", http.StatusServiceUnavailable)
+		return
+	}
 	if job.ID == "" {
 		http.NotFound(w, r)
 		return

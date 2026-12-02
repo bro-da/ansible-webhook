@@ -79,10 +79,12 @@ example and deployment instructions.
 | `targets.<alias>.limit` | Ansible host or group pattern passed to `--limit`. Required for every target. |
 | `targets.<alias>.queue` | Optional queue name. Defaults to the value of `limit`. Use the same name to serialize jobs across targets or hooks within one webhook process. |
 | `targets.<alias>.secret-env` | Environment variable holding the target's bearer token. Overrides the hook-wide default. |
+| `targets.<alias>.playbooks` | Optional nonempty list of allowed playbook aliases for this target. When omitted, the target can use all aliases defined in the hook. Use distinct tokens for scoped targets. |
 | `secret-env` | Optional default token variable for targets without their own. Each target must resolve to a populated token. |
 | `timeout` | Positive Go duration, such as `30s` or `10m`. Defaults to `30m` and applies once a job starts. |
+| `github` | Optional GitHub push authentication policy for this hook. Configure an exact `repository` and branch `ref`, a signing `secret-env`, a `target`, and a `playbook` alias unless the hook uses `execute-playbook`. Requires the `-ansible-state-db` flag. |
 
-The job endpoint accepts `POST` with `Authorization: Bearer TOKEN`. Select
+For a bearer-authenticated hook, submit `POST` with `Authorization: Bearer TOKEN`. Select
 the playbook using `playbook` or `X-Ansible-Playbook`, and the target using
 `target` or `X-Ansible-Target`. Each selector accepts a single configured
 alias. For a fixed playbook, send only the target selector. Existing
@@ -100,3 +102,6 @@ message, success code, and output capture options apply to hooks outside
 the job API. To pass selected request data into managed jobs, use
 `pass-environment-to-command` or `pass-file-to-command` with `HOOK_` environment
 variable names.
+
+For the GitHub policy example and persistent delivery behavior, see
+[Accept signed GitHub pushes as queued jobs](Ansible-Setup.md#accept-signed-github-pushes-as-queued-jobs).
