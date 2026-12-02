@@ -1,10 +1,9 @@
 ---
 - name: Submit an authenticated Ansible job
   ansible.builtin.uri:
-    url: "{{ webhook_url }}/hooks/verify?target=local"
+    url: "{{ job_endpoint | default(webhook_url ~ '/hooks/verify?target=local') }}"
     method: POST
-    headers:
-      Authorization: "Bearer {{ test_token }}"
+    headers: "{{ {'Authorization': 'Bearer ' ~ test_token} | combine(job_headers | default({})) }}"
     body_format: json
     body: "{{ job_payload }}"
     status_code: 202
@@ -46,3 +45,8 @@
       - test_vault_password not in job.content
       - test_vault_entry not in job.content
       - "'PLAY RECAP' not in job.content"
+
+- name: Check the selected execution profile
+  when: job_profile is defined
+  ansible.builtin.assert:
+    that: job.json.profile == job_profile

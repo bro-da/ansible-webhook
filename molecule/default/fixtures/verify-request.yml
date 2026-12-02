@@ -1,0 +1,21 @@
+---
+- name: Verify the modular webhook contract
+  hosts: local
+  gather_facts: false
+  vars:
+    requested: "{{ lookup('ansible.builtin.file', lookup('ansible.builtin.env', 'HOOK_INPUTS_FILE')) | from_json }}"
+  tasks:
+    - name: Verify typed path and JSON body inputs in check mode
+      ansible.builtin.assert:
+        that:
+          - ansible_check_mode
+          - requested.service == 'billing'
+          - requested.revision == 'release-42'
+          - requested.replicas == 3
+          - requested.restart is sameas true
+      tags: [verify]
+
+    - name: Confirm tasks outside the chosen profile are skipped
+      ansible.builtin.fail:
+        msg: This task is outside the verify tag.
+      tags: [outside-profile]

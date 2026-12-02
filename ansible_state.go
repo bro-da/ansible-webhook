@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/adnanh/webhook/internal/hook"
 	"github.com/ncruces/go-sqlite3/driver"
 )
 
@@ -132,6 +133,7 @@ type persistedAnsibleRun struct {
 	Directory string
 	Limit     string
 	Timeout   time.Duration
+	Options   hook.AnsibleProfileOptions
 	Inputs    hookInputs
 	SecretEnv []string
 }

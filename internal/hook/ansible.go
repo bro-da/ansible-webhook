@@ -15,6 +15,7 @@ type AnsibleJobs struct {
 	SecretEnv  string                   `json:"secret-env,omitempty"`
 	Timeout    string                   `json:"timeout,omitempty"`
 	GitHub     *GitHubDelivery          `json:"github,omitempty"`
+	Request    *AnsibleRequest          `json:"request,omitempty"`
 	RunTimeout time.Duration            `json:"-"`
 }
 
@@ -23,6 +24,7 @@ type AnsibleTarget struct {
 	Queue     string   `json:"queue,omitempty"`
 	SecretEnv string   `json:"secret-env,omitempty"`
 	Playbooks []string `json:"playbooks,omitempty"`
+	Inventory string   `json:"inventory,omitempty"`
 }
 
 type GitHubDelivery struct {
@@ -132,6 +134,11 @@ func (h *Hook) validateAnsible() error {
 			return fmt.Errorf("ansible-jobs timeout must be a positive duration")
 		}
 		jobs.RunTimeout = timeout
+	}
+	if jobs.Request != nil {
+		if err := h.validateAnsibleRequest(); err != nil {
+			return err
+		}
 	}
 	for _, args := range [][]Argument{h.PassEnvironmentToCommand, h.PassFileToCommand} {
 		for _, arg := range args {

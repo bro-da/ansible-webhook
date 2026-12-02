@@ -12,3 +12,25 @@
     - source: payload
       name: revision
       envname: HOOK_REVISION
+- id: automation
+  ansible-inventory: inventory.ini
+  ansible-jobs:
+    targets:
+      local:
+        limit: local
+        secret-env: WEBHOOK_TEST_TOKEN
+    playbooks:
+      verify: verify-request.yml
+    request:
+      playbooks:
+        verify:
+          path-inputs: [service]
+          inputs:
+            service: {type: string, pattern: '^[a-z]+$'}
+            revision: {type: string, required: true}
+            replicas: {type: integer}
+            restart: {type: boolean}
+          profiles:
+            preview:
+              targets: [local]
+              options: {check: true, tags: [verify], forks: 2}

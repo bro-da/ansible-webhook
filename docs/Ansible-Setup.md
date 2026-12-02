@@ -339,3 +339,82 @@ docker pull "${WEBHOOK_IMAGE}"
 Use the same `WEBHOOK_IMAGE` reference in your container service definition
 or in place of the image tag in the Docker command above. Keep the
 configuration and SQLite state mounts when replacing the container.
+
+## Define a modular playbook endpoint
+
+For callers that can set headers, opt into `ansible-jobs.request`. Use
+the headers to choose a playbook, a target, and a named execution profile.
+Each playbook declares the inputs it accepts and which profiles run on
+which targets. You can add a playbook, profile, or input in YAML.
+
+```yaml
+- id: automation
+  ansible-inventory: inventory.ini
+  ansible-jobs:
+    playbooks:
+      deploy: deploy.yml
+    targets:
+      staging:
+        limit: staging
+        secret-env: STAGING_TOKEN
+        playbooks: [deploy]
+    request:
+      playbooks:
+        deploy:
+          path-inputs: [service]
+          inputs:
+            service: {type: string, pattern: '^[a-z][a-z0-9-]*$'}
+            revision: {type: string, required: true}
+            replicas: {type: integer}
+            restart: {type: boolean}
+          profiles:
+            preview:
+              targets: [staging]
+              timeout: 5m
+              options:
+                check: true
+                tags: [deploy]
+                forks: 2
+            apply:
+              targets: [staging]
+```
+
+```sh
+curl -i -X POST 'http://127.0.0.1:9000/hooks/_ansible/run/automation/billing' \
+  -H "Authorization: Bearer $STAGING_TOKEN" \
+  -H 'X-Ansible-Playbook: deploy' \
+  -H 'X-Ansible-Target: staging' \
+  -H 'X-Ansible-Profile: preview' \
+  -H 'Content-Type: application/json' \
+  --data '{"revision":"release-42","replicas":3,"restart":true}'
+```
+
+The path value `billing` fills the first declared path input, `service`.
+List additional path inputs in their URL order. Paths carry strings.
+JSON body inputs support `string`, `integer`, `number`, `boolean`,
+`array`, and `object`. Input names must be declared. Webhook rejects
+missing required inputs, duplicate names, and invalid types before
+queuing the job. For a playbook with no path inputs, end the URL at the
+hook ID. The status response includes the selected profile.
+
+Read all inputs into a named variable in the playbook:
+
+```yaml
+vars:
+  requested: "{{ lookup('ansible.builtin.file', lookup('ansible.builtin.env', 'HOOK_INPUTS_FILE')) | from_json }}"
+```
+
+Use values such as `requested.revision` in the relevant tasks. Webhook
+provides the validated object as a private temporary JSON file on the
+controller and deletes it after the run. The file keeps caller inputs
+separate from Ansible's connection variables. Keep credentials in
+Vault or the controller's secret store. With `-ansible-state-db` enabled,
+SQLite preserves the selected profile and validated inputs for queued
+jobs across restarts.
+
+Profiles can set `check`, `tags`, `skip-tags`, and `forks` under
+`options`, plus a `timeout` no longer than the hook's timeout. A target
+can set `inventory` to use its own inventory file. These settings come
+from the hook configuration. The request selects names through the
+three headers. Signed GitHub hooks retain their configured provider
+endpoint and server-selected execution settings.

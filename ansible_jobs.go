@@ -34,6 +34,30 @@ type ansibleSelection struct {
 	playbookAlias string
 	targetAlias   string
 	target        hook.AnsibleTarget
+	profileName   string
+	profile       hook.AnsibleProfile
+	inputJSON     []byte
+}
+
+func (s ansibleSelection) inventory(h *hook.Hook) string {
+	if s.target.Inventory != "" {
+		return s.target.Inventory
+	}
+	return h.AnsibleInventory
+}
+
+func (s ansibleSelection) timeout(h *hook.Hook) time.Duration {
+	if s.profile.Duration != 0 {
+		return s.profile.Duration
+	}
+	return h.AnsibleJobs.RunTimeout
+}
+
+func (s ansibleSelection) inputs(h *hook.Hook, r *hook.Request) hookInputs {
+	if s.inputJSON != nil {
+		return hookInputs{RequestJSON: s.inputJSON}
+	}
+	return collectHookInputs(h, r)
 }
 
 func selector(r *http.Request, query url.Values, name, header string) string {
@@ -135,6 +159,7 @@ type ansibleJob struct {
 	ID         string     `json:"id"`
 	Hook       string     `json:"hook"`
 	Playbook   string     `json:"playbook,omitempty"`
+	Profile    string     `json:"profile,omitempty"`
 	Target     string     `json:"target"`
 	Status     string     `json:"status"`
 	QueuedAt   time.Time  `json:"queued_at"`
@@ -198,7 +223,7 @@ func (q *ansibleJobQueue) submit(h *hook.Hook, r *hook.Request, selection ansibl
 	}
 	job := ansibleJob{
 		ID: hex.EncodeToString(random[:]), Hook: h.ID, Playbook: selection.playbookAlias,
-		Target: selection.targetAlias, Status: "queued", QueuedAt: time.Now().UTC(),
+		Target: selection.targetAlias, Profile: selection.profileName, Status: "queued", QueuedAt: time.Now().UTC(),
 		secretEnv: selection.target.SecretEnv,
 	}
 
@@ -246,9 +271,9 @@ func (q *ansibleJobQueue) submitDurable(h *hook.Hook, r *hook.Request, selection
 		return ansibleJob{}, false, err
 	}
 	run := persistedAnsibleRun{
-		Playbook: selection.playbook, Inventory: h.AnsibleInventory, Directory: directory,
-		Limit: selection.target.Limit, Timeout: h.AnsibleJobs.RunTimeout,
-		Inputs: collectHookInputs(h, r), SecretEnv: ansibleSecretEnv(h.AnsibleJobs),
+		Playbook: selection.playbook, Inventory: selection.inventory(h), Directory: directory,
+		Limit: selection.target.Limit, Timeout: selection.timeout(h), Options: selection.profile.Options,
+		Inputs: selection.inputs(h, r), SecretEnv: ansibleSecretEnv(h.AnsibleJobs),
 	}
 	queue := selection.target.Queue
 	inserted, err := enqueueAnsibleJob(q.db, queue, job, run, delivery)
@@ -317,7 +342,7 @@ func (q *ansibleJobQueue) runDurable(queue string) {
 				ID: job.Hook, ExecutePlaybook: run.Playbook, AnsibleInventory: run.Inventory,
 				CommandWorkingDirectory: run.Directory, AnsibleJobs: &hook.AnsibleJobs{},
 			}
-			cmd, err := newHookCommand(ctx, h, &hook.Request{ID: job.ID}, run.Limit)
+			cmd, err := newAnsibleCommand(ctx, h, run.Limit, run.Options)
 			if err != nil {
 				return err
 			}
@@ -355,8 +380,13 @@ func (q *ansibleJobQueue) run(queue string) {
 
 		h := *work.hook
 		h.ExecutePlaybook = work.selection.playbook
-		job = executeAnsibleJob(job, h.AnsibleJobs.RunTimeout, func(ctx context.Context) error {
-			_, err := runHook(ctx, &h, work.request, work.selection.target.Limit)
+		h.AnsibleInventory = work.selection.inventory(&h)
+		job = executeAnsibleJob(job, work.selection.timeout(&h), func(ctx context.Context) error {
+			cmd, err := newAnsibleCommand(ctx, &h, work.selection.target.Limit, work.selection.profile.Options)
+			if err != nil {
+				return err
+			}
+			_, err = runHookCommand(cmd, &h, work.request.ID, work.selection.inputs(&h, work.request), ansibleSecretEnv(h.AnsibleJobs))
 			return err
 		})
 		q.mu.Lock()

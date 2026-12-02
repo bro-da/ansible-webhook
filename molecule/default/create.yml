@@ -70,6 +70,7 @@
       loop:
         - {source: hooks.yml, destination: /etc/ansible-webhook/hooks.yaml}
         - {source: verify.yml, destination: /ansible/verify.yml}
+        - {source: verify-request.yml, destination: /ansible/verify-request.yml}
         - {source: inventory.ini, destination: /ansible/inventory.ini}
         - {source: ansible.cfg, destination: /ansible/ansible.cfg}
         - {source: vault.yml, destination: /ansible/vault.yml}

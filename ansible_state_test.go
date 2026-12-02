@@ -95,7 +95,8 @@ func TestAnsibleQueueRecoveryPreservesPendingWork(t *testing.T) {
 	job := ansibleJob{Hook: "deploy", Status: "queued", secretEnv: "DEPLOY_TOKEN"}
 	run := persistedAnsibleRun{
 		Playbook: "deploy.yml", Limit: "staging", Directory: t.TempDir(),
-		Inputs: hookInputs{Env: []string{"HOOK_REVISION=first"}, Files: []hook.FileParameter{{EnvName: "HOOK_FILE", Data: []byte{1, 2, 3}}}},
+		Options: hook.AnsibleProfileOptions{Check: true, Tags: []string{"deploy"}, Forks: 2},
+		Inputs:  hookInputs{RequestJSON: []byte(`{"service":"billing","replicas":3}`), Env: []string{"HOOK_REVISION=first"}, Files: []hook.FileParameter{{EnvName: "HOOK_FILE", Data: []byte{1, 2, 3}}}},
 	}
 	for _, id := range []string{"running-before-shutdown", "first-waiting", "second-waiting"} {
 		job.ID = id

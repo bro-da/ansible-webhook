@@ -90,6 +90,19 @@
         expected_status: failed
         expected_exit_code: 2
 
+    - name: Run a validated modular request through the durable queue
+      ansible.builtin.include_tasks: run-job.yml
+      vars:
+        job_endpoint: "{{ webhook_url }}/hooks/_ansible/run/automation/billing"
+        job_headers:
+          X-Ansible-Playbook: verify
+          X-Ansible-Target: local
+          X-Ansible-Profile: preview
+        job_profile: preview
+        job_payload: {revision: release-42, replicas: 3, restart: true}
+        expected_status: succeeded
+        expected_exit_code: 0
+
     - name: Read container logs
       ansible.builtin.command:
         argv: [docker, logs, "{{ container }}"]

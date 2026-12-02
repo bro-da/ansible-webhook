@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -299,11 +300,11 @@ func main() {
 	))
 	r.Use(func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			h := matchLoadedHook(mux.Vars(r)["id"])
+			h := matchLoadedHook(hookID(r))
 			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), requestHookKey{}, h)))
 		})
 	})
-	r.Use(middleware.NewLogger(isAnsibleRequest))
+	r.Use(middleware.NewLogger(loggedRequestURI))
 	r.Use(chimiddleware.Recoverer)
 
 	if *debug {
@@ -333,6 +334,7 @@ func main() {
 	})
 
 	r.HandleFunc(ansibleStatusRoute()+"/{ansibleJobID:[a-f0-9]{32}}", ansibleJobStatus)
+	registerAnsibleRequestRoutes(r)
 	r.HandleFunc(hooksURL, hookHandler)
 
 	// Create common HTTP server settings
@@ -367,12 +369,24 @@ func requestHook(r *http.Request) *hook.Hook {
 	if h, ok := r.Context().Value(requestHookKey{}).(*hook.Hook); ok {
 		return h
 	}
-	return matchLoadedHook(mux.Vars(r)["id"])
+	return matchLoadedHook(hookID(r))
 }
 
 func isAnsibleRequest(r *http.Request) bool {
 	h := requestHook(r)
-	return mux.Vars(r)["ansibleJobID"] != "" || h != nil && h.RunsAnsible()
+	vars := mux.Vars(r)
+	return vars["ansibleJobID"] != "" || vars["ansibleHookID"] != "" || h != nil && h.RunsAnsible()
+}
+
+func loggedRequestURI(r *http.Request) string {
+	if id := mux.Vars(r)["ansibleHookID"]; id != "" {
+		return makeBaseURL(hooksURLPrefix) + "/_ansible/run/" + id
+	}
+	if isAnsibleRequest(r) {
+		path, _, _ := strings.Cut(r.RequestURI, "?")
+		return path
+	}
+	return r.RequestURI
 }
 
 func hookHandler(w http.ResponseWriter, r *http.Request) {
@@ -384,12 +398,17 @@ func hookHandler(w http.ResponseWriter, r *http.Request) {
 	log.Printf("[%s] incoming HTTP %s request from %s\n", req.ID, r.Method, r.RemoteAddr)
 
 	// TODO: rename this to avoid confusion with Request.ID
-	id := mux.Vars(r)["id"]
+	id := hookID(r)
 
 	matchedHook := requestHook(r)
 	if matchedHook == nil {
 		w.WriteHeader(http.StatusNotFound)
 		fmt.Fprint(w, "Hook not found.")
+		return
+	}
+	modular := mux.Vars(r)["ansibleHookID"] != ""
+	if modular != (matchedHook.AnsibleJobs != nil && matchedHook.AnsibleJobs.Request != nil) {
+		http.NotFound(w, r)
 		return
 	}
 
@@ -404,9 +423,17 @@ func hookHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var ok bool
-		selection, ok = selectAnsibleRun(matchedHook, r)
+		if modular {
+			selection, ok = selectAnsibleRequest(matchedHook, r)
+		} else {
+			selection, ok = selectAnsibleRun(matchedHook, r)
+		}
 		if !ok {
-			http.Error(w, "Supply a configured Ansible playbook and target.", http.StatusBadRequest)
+			message := "Supply a configured Ansible playbook and target."
+			if modular {
+				message = "Supply one configured playbook, target, and profile in their Ansible headers."
+			}
+			http.Error(w, message, http.StatusBadRequest)
 			return
 		}
 		if github == nil && !requireAnsibleToken(w, r, selection.target.SecretEnv) {
@@ -414,6 +441,10 @@ func hookHandler(w http.ResponseWriter, r *http.Request) {
 		}
 		if !selection.target.AllowsPlaybook(selection.playbookAlias) {
 			http.Error(w, "Playbook is not allowed for this target.", http.StatusForbidden)
+			return
+		}
+		if modular && !selection.profile.AllowsTarget(selection.targetAlias) {
+			http.Error(w, "Profile is not allowed for this target.", http.StatusForbidden)
 			return
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, ansibleBodyLimit)
@@ -463,6 +494,9 @@ func hookHandler(w http.ResponseWriter, r *http.Request) {
 	if len(matchedHook.IncomingPayloadContentType) != 0 {
 		req.ContentType = matchedHook.IncomingPayloadContentType
 	}
+	if modular {
+		req.ContentType = "application/json"
+	}
 	if github != nil {
 		mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 		if err != nil || mediaType != "application/json" {
@@ -486,6 +520,10 @@ func hookHandler(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, "Could not read GitHub delivery.", http.StatusBadRequest)
 				return
 			}
+			if modular {
+				http.Error(w, "Could not read Ansible inputs.", http.StatusBadRequest)
+				return
+			}
 			log.Printf("[%s] error reading the request body: %+v\n", req.ID, err)
 		}
 	}
@@ -502,6 +540,26 @@ func hookHandler(w http.ResponseWriter, r *http.Request) {
 	req.ParseQuery(r.URL.Query())
 
 	switch {
+	case modular:
+		if len(req.Body) != 0 {
+			mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+			if err != nil || mediaType != "application/json" {
+				http.Error(w, "Ansible inputs must use application/json.", http.StatusUnsupportedMediaType)
+				return
+			}
+		}
+		definition := matchedHook.AnsibleJobs.Request.Playbooks[selection.playbookAlias]
+		inputs, err := readAnsibleInputs(definition, r, req.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		selection.inputJSON, err = json.Marshal(inputs)
+		if err != nil {
+			http.Error(w, "Could not encode Ansible inputs.", http.StatusBadRequest)
+			return
+		}
+		req.Payload = inputs
 	case strings.Contains(req.ContentType, "json"):
 		err = req.ParseJSONPayload()
 		if err != nil {
@@ -713,20 +771,7 @@ func hookHandler(w http.ResponseWriter, r *http.Request) {
 
 func newHookCommand(ctx context.Context, h *hook.Hook, r *hook.Request, limit string) (*exec.Cmd, error) {
 	if h.ExecutePlaybook != "" {
-		var args []string
-		if h.AnsibleInventory != "" {
-			args = append(args, "--inventory="+h.AnsibleInventory)
-		}
-		if limit != "" {
-			args = append(args, "--limit="+limit)
-		}
-		args = append(args, "--", h.ExecutePlaybook)
-		cmd := exec.CommandContext(ctx, "ansible-playbook", args...)
-		if cmd.Err != nil {
-			return nil, cmd.Err
-		}
-		configureAnsibleProcess(cmd)
-		return cmd, nil
+		return newAnsibleCommand(ctx, h, limit, hook.AnsibleProfileOptions{})
 	}
 
 	// check the command exists
@@ -759,6 +804,35 @@ func newHookCommand(ctx context.Context, h *hook.Hook, r *hook.Request, limit st
 	return cmd, nil
 }
 
+func newAnsibleCommand(ctx context.Context, h *hook.Hook, limit string, options hook.AnsibleProfileOptions) (*exec.Cmd, error) {
+	var args []string
+	if h.AnsibleInventory != "" {
+		args = append(args, "--inventory="+h.AnsibleInventory)
+	}
+	if limit != "" {
+		args = append(args, "--limit="+limit)
+	}
+	if options.Check {
+		args = append(args, "--check")
+	}
+	if len(options.Tags) != 0 {
+		args = append(args, "--tags="+strings.Join(options.Tags, ","))
+	}
+	if len(options.SkipTags) != 0 {
+		args = append(args, "--skip-tags="+strings.Join(options.SkipTags, ","))
+	}
+	if options.Forks > 0 {
+		args = append(args, "--forks="+strconv.Itoa(options.Forks))
+	}
+	args = append(args, "--", h.ExecutePlaybook)
+	cmd := exec.CommandContext(ctx, "ansible-playbook", args...)
+	if cmd.Err != nil {
+		return nil, cmd.Err
+	}
+	configureAnsibleProcess(cmd)
+	return cmd, nil
+}
+
 func handleHook(h *hook.Hook, r *hook.Request) (string, error) {
 	return runHook(context.Background(), h, r, "")
 }
@@ -776,8 +850,9 @@ func runHook(ctx context.Context, h *hook.Hook, r *hook.Request, limit string) (
 }
 
 type hookInputs struct {
-	Env   []string
-	Files []hook.FileParameter
+	Env         []string
+	Files       []hook.FileParameter
+	RequestJSON []byte
 }
 
 func collectHookInputs(h *hook.Hook, r *hook.Request) hookInputs {
@@ -800,6 +875,23 @@ func runHookCommand(cmd *exec.Cmd, h *hook.Hook, requestID string, inputs hookIn
 	usesAnsible := h.RunsAnsible()
 	started := time.Now()
 	cmd.Dir = h.CommandWorkingDirectory
+	if inputs.RequestJSON != nil {
+		file, err := os.CreateTemp("", "ansible-webhook-inputs-*.json")
+		if err != nil {
+			return "", err
+		}
+		defer os.Remove(file.Name())
+		_, writeErr := file.Write(inputs.RequestJSON)
+		closeErr := file.Close()
+		if err := errors.Join(writeErr, closeErr); err != nil {
+			return "", err
+		}
+		path, err := filepath.Abs(file.Name())
+		if err != nil {
+			return "", err
+		}
+		inputs.Env = append(inputs.Env, "HOOK_INPUTS_FILE="+path)
+	}
 
 	for _, file := range inputs.Files {
 		tmpfile, err := ioutil.TempFile(h.CommandWorkingDirectory, file.EnvName)

@@ -76,12 +76,14 @@ example and deployment instructions.
 | --- | --- |
 | `playbooks` | Maps public playbook aliases to paths on the controller. Omit this map when the hook uses a fixed `execute-playbook`. |
 | `targets` | Maps public target aliases to target definitions. At least one target is required. |
+| `targets.<alias>.inventory` | Optional inventory source for the target. Defaults to the hook's `ansible-inventory`. |
 | `targets.<alias>.limit` | Ansible host or group pattern passed to `--limit`. Required for every target. |
 | `targets.<alias>.queue` | Optional queue name. Defaults to the value of `limit`. Use the same name to serialize jobs across targets or hooks within one webhook process. |
 | `targets.<alias>.secret-env` | Environment variable holding the target's bearer token. Overrides the hook-wide default. |
 | `targets.<alias>.playbooks` | Optional nonempty list of allowed playbook aliases for this target. When omitted, the target can use all aliases defined in the hook. Use distinct tokens for scoped targets. |
 | `secret-env` | Optional default token variable for targets without their own. Each target must resolve to a populated token. |
 | `timeout` | Positive Go duration, such as `30s` or `10m`. Defaults to `30m` and applies once a job starts. |
+| `request` | Optional per-playbook input definitions and header-selected profiles for the modular bearer endpoint. See the [modular playbook example](Ansible-Setup.md#define-a-modular-playbook-endpoint). |
 | `github` | Optional GitHub push authentication policy for this hook. Configure an exact `repository` and branch `ref`, a signing `secret-env`, a `target`, and a `playbook` alias unless the hook uses `execute-playbook`. Requires the `-ansible-state-db` flag. |
 
 For a bearer-authenticated hook, submit `POST` with `Authorization: Bearer TOKEN`. Select
