@@ -2,8 +2,9 @@
 
 This walkthrough builds the fork, runs a playbook against localhost, and
 checks the job result over HTTP. It uses an authenticated `ansible-jobs` hook.
-Use the [hook reference](Hook-Definition.md) if you want a fixed playbook
-that returns output in the HTTP response.
+To choose a hook mode or look up its request format, start with the
+[API reference](Ansible-API.md). For provider-specific setup, see
+[Connect webhook providers](Ansible-Providers.md).
 
 ## Install the controller tools
 
@@ -124,10 +125,11 @@ curl -i "http://127.0.0.1:9000${JOB_PATH}" \
   -H "Authorization: Bearer $WEBHOOK_LOCAL_TOKEN"
 ```
 
-Poll until the status is `succeeded`, `failed`, or `timed-out`. The sample
+Poll until the status is `succeeded`, `failed`, `timed-out`, or `interrupted`. The sample
 should finish with `"status":"succeeded"` and `"exit_code":0`. The job status
 includes timestamps and an exit code when available. A terminal status
 describes the playbook run. The HTTP status of the GET describes the lookup.
+See the [job response fields](Ansible-API.md#job-lifecycle).
 
 ## Configure deployment targets
 
@@ -135,10 +137,11 @@ describes the playbook run. The HTTP status of the GET describes the lookup.
   target alias for each environment and set its `limit` to the Ansible host
   pattern you want to pass to `--limit`. The playbook's own `hosts` pattern
   also applies.
-- Store each environment's bearer token outside the repository and inject it
-  into the service environment. Use different tokens for staging and
-  production if their callers differ. Submit jobs and check their status
-  over HTTPS when calling from another machine.
+- Store bearer tokens outside the repository and inject them into the service
+  environment. Assign distinct tokens to staging and production. Set each
+  target's `playbooks` allowlist to the aliases that credential may run.
+  Submit jobs and check their status over HTTPS when calling from another
+  machine.
 - Give the service account access to the playbooks, inventory, and any
   required SSH or vault credentials. Keep webhook authorization tokens
   separate from Ansible connection credentials.
@@ -151,6 +154,59 @@ describes the playbook run. The HTTP status of the GET describes the lookup.
 See the [Ansible hook reference](Hook-Definition.md#queue-authenticated-ansible-jobs)
 for configuration keys and the [webhook flags](Webhook-Parameters.md)
 for listener and TLS settings.
+
+## Load deployment credentials with Ansible Vault
+
+Use distinct secrets for request authentication, the Vault password, and
+the credentials inside Vault. Send deployment inputs such as a revision
+or an image tag in the webhook request. Keep deployment credentials in
+an encrypted playbook variables file.
+
+Place this `ansible.cfg` next to the playbook, or set `ANSIBLE_CONFIG`
+in the service environment to point to a trusted configuration file.
+
+```ini
+[defaults]
+vault_password_file = /run/secrets/ansible-vault-password
+```
+
+Create the password file using your secret store and grant read access
+to the webhook service account. Use mode `0600` or `0400` and keep it
+outside the repository. In a container, mount it at the configured path
+and make it readable by UID `10001`. For controlled password retrieval
+at job time, use an executable Vault password client that runs under
+the controller's identity.
+
+From the controller's playbook directory, open the Vault editor:
+
+```sh
+ansible-vault create vault.yml --vault-password-file /run/secrets/ansible-vault-password
+```
+
+Add a variable such as `deployment_api_token` inside the editor. Load
+the encrypted file and use the variable only in the task that needs it:
+
+```yaml
+- hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - vault.yml
+  tasks:
+    - name: Check the deployment API
+      ansible.builtin.uri:
+        url: https://deploy.example.com/api/status
+        headers:
+          Authorization: "Bearer {{ deployment_api_token }}"
+      no_log: true
+```
+
+Ansible decrypts the variable when the job runs. The service account has
+ongoing access to a mounted password file, so restrict that account and
+its filesystem mounts. Use `no_log: true` on tasks that handle secrets
+and leave response output capture disabled for fixed hooks that handle
+credentials. Managed job responses contain status and exit metadata.
+[Ansible Vault guide](https://docs.ansible.com/ansible/latest/vault_guide/vault.html)
 
 ## Queues, timeouts, and logs
 
@@ -176,7 +232,16 @@ Without the flag, bearer-authenticated jobs use the in-memory queue.
 It keeps up to 128 job records and discards finished records after
 one hour or when space is needed. A restart clears that state.
 SQLite retains job status and GitHub delivery history. Each managed
-request body can be up to 1 MiB.
+request body can be up to 1 MiB. Use a single service instance per
+database. When backing up a live database, use SQLite's backup command
+and protect the backup like the original state directory.
+
+```sh
+(umask 077; sqlite3 /state/webhook.sqlite ".backup '/state-backups/webhook.sqlite'")
+```
+
+Create the private backup directory first. Stop the service before
+replacing the database from a backup.
 
 Managed jobs discard Ansible output. Webhook logs the hook, target, status,
 duration, and exit code when available. To diagnose a playbook failure,
@@ -194,8 +259,8 @@ ansible-playbook -i inventory.ini --limit local --list-hosts verify.yml
 | --- | --- |
 | Hook configuration fails to load | Confirm `ansible-jobs.targets` is populated and all named token variables are available to the webhook process. Check that each hook configures either a fixed `execute-playbook` or an `ansible-jobs.playbooks` map. |
 | POST returns `400` | Check that the configured aliases match the request and that each selector is sent once. Send only the target selector when the hook uses a fixed playbook. |
-| POST or status GET returns `401` | Supply the selected target's token in `Authorization: Bearer …`. Status lookup requires the same target credential as submission. |
-| POST returns `403` | A configured trigger rule can reject a request even when its bearer token is valid. Check the rule and the request signature or parameters. |
+| POST or status GET returns `401` | For a bearer job, check the selected target's token. For a signed GitHub submission, check the signature and exact request body. Every status lookup uses the target bearer token. |
+| POST returns `403` | Check target playbook and profile permissions, GitHub repository and branch policy, and any additional trigger rules. |
 | POST returns `503` | The in-memory queue may be full, or webhook could not write the SQLite queue. Check the service logs and retry after the queue frees up or storage is available. |
 | Status GET returns `404` | Check the exact `Location` path. The job may have expired, been evicted, or been lost on restart. |
 | Job fails or reports no exit code | Verify that the service can find `ansible-playbook`, read the inventory and playbook paths, and reach the expected hosts. |
@@ -234,7 +299,14 @@ to be writable by that account.
 
 ## Run the Molecule scenario
 
-From the repository root, use Docker and Python 3.12:
+First run the Go unit and integration tests from the repository root:
+
+```sh
+go test ./...
+go test -race -run 'AnsibleRequestAPI|AnsibleQueueRecovery|GitHubDelivery|ManagedAnsibleJobs' ./...
+```
+
+For an end-to-end run with Docker and real Ansible, use Python 3.12:
 
 ```sh
 python3 -m venv .venv
@@ -247,8 +319,8 @@ Molecule builds the image, starts a test container on a random loopback port,
 and cleans up the container afterward. It checks the runtime user, rejects
 unauthenticated submissions and status requests, and runs a real playbook
 that loads encrypted Vault variables. It also verifies idempotence, failure
-reporting, and that test secrets stay out of job responses and container logs.
-To test a specific image already available to Docker, set
+reporting, typed modular inputs and execution profiles on the SQLite queue,
+and that test secrets stay out of job responses and container logs. To test a specific image already available to Docker, set
 `WEBHOOK_TEST_IMAGE` to its tag before running `molecule test`.
 
 ## Accept signed GitHub pushes as queued jobs
@@ -290,12 +362,25 @@ volume writable by UID and GID `10001` and add the flag, for example
 `-ansible-state-db /state/webhook.sqlite`. Run one webhook process per
 database, keep it on local storage, and preserve it across restarts.
 
-For example, with the config and token variables already available:
+Initialize the volume before the first run. Set `WEBHOOK_IMAGE` to the
+reviewed image reference, as described in the next section.
+
+```sh
+docker volume create ansible-webhook-state
+docker run --rm --user 0:0 \
+  --mount type=volume,source=ansible-webhook-state,target=/state \
+  --entrypoint /bin/sh "${WEBHOOK_IMAGE}" \
+  -c 'chown 10001:10001 /state && chmod 0700 /state'
+```
+
+With the GitHub hook configuration and both secret variables available
+to the Docker client, start the service.
 
 ```sh
 docker run --rm --name ansible-webhook \
   --publish 127.0.0.1:9000:9000 \
-  --env WEBHOOK_LOCAL_TOKEN \
+  --env PRODUCTION_STATUS_TOKEN \
+  --env GITHUB_PRODUCTION_SIGNING_SECRET \
   --mount "type=bind,source=$PWD,target=/ansible,readonly" \
   --mount "type=bind,source=$PWD/hooks.yaml,target=/etc/ansible-webhook/hooks.yaml,readonly" \
   --mount type=volume,source=ansible-webhook-state,target=/state \
@@ -303,14 +388,14 @@ docker run --rm --name ansible-webhook \
   -hooks /etc/ansible-webhook/hooks.yaml -verbose -ansible-state-db /state/webhook.sqlite
 ```
 
-Create the volume and grant UID/GID `10001` write access before first
-use. Pass the status token and signing secret as environment variables
-for GitHub hooks, using the names from your own hook configuration.
+For a bearer-only job, use the same state volume and pass the target
+token required by that hook configuration.
 
 A new accepted GitHub delivery returns HTTP `202`. A redelivery or an
 identical signed body sent under a new delivery ID returns HTTP `200` and
 the original job ID and status URL. Reusing an accepted delivery ID with
-a different signed body returns `409`. The database stores delivery IDs, body hashes, and job metadata. It
+a different signed body returns `409`. The database stores delivery IDs,
+body hashes, and job metadata. It
 also stores the selected execution settings and mapped request values
 needed by queued jobs. Webhook clears those inputs when a job finishes
 or is marked interrupted. Keep the SQLite directory private and keep

@@ -52,7 +52,8 @@ Playbook hooks take their playbook and inventory from the hook configuration. To
 
 Add `ansible-jobs` to enable authenticated submissions and status tracking.
 See the [Ansible setup guide](Ansible-Setup.md) for a runnable localhost
-example and deployment instructions.
+example and deployment instructions. See the [API reference](Ansible-API.md)
+for submission and status response details.
 
 ```yaml
 - id: deploy

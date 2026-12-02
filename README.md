@@ -5,12 +5,16 @@ allowlisted playbook and target names through headers or query parameters.
 Each target queue runs one job at a time, and callers can check progress at
 the status URL returned when a job is submitted.
 
-- [Ansible setup and operations guide](docs/Ansible-Setup.md) covers
-  installation, inventory, tokens, a localhost example, and troubleshooting.
-- [Hook configuration reference](docs/Hook-Definition.md) covers the fixed
-  playbook and queued job modes, alongside the upstream command hooks.
-- [Container setup and Molecule tests](docs/Ansible-Setup.md#run-the-container)
-  cover running the GHCR image and testing it locally.
+## Documentation
+
+- [Start here](docs/Ansible-Setup.md) for a localhost playbook, job polling, and container setup.
+- [API reference](docs/Ansible-API.md) for hook modes, headers, path and body inputs, job states, and HTTP errors.
+- [Modular playbook example](docs/Ansible-Setup.md#define-a-modular-playbook-endpoint) for typed inputs and execution profiles.
+- [Provider examples](docs/Ansible-Providers.md) for GitHub, GitLab, Docker Hub, and Gitea.
+- [SQLite queues](docs/Ansible-Setup.md#queues-timeouts-and-logs) for recovery, timeouts, and logs.
+- [Ansible Vault](docs/Ansible-Setup.md#load-deployment-credentials-with-ansible-vault) for deployment credentials.
+- [Testing and image releases](docs/Ansible-Setup.md#run-the-molecule-scenario) for Go tests, Molecule, GHCR, SBOMs, and provenance.
+- [Hook configuration](docs/Hook-Definition.md) and [command-line flags](docs/Webhook-Parameters.md) for the full reference.
 
 ## Upstream webhook ![build-status][badge]
 

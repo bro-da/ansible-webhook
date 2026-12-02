@@ -1,6 +1,8 @@
 # Webhook parameters
 ```
 Usage of webhook:
+  -ansible-state-db string
+        SQLite file for the durable Ansible job queue and GitHub deliveries
   -cert string
         path to the HTTPS certificate pem file (default "cert.pem")
   -cipher-suites string
@@ -10,7 +12,7 @@ Usage of webhook:
   -header value
         response header to return, specified in format name=value, use multiple times to set multiple headers
   -hooks value
-        path to the json file containing defined hooks the webhook should serve, use multiple times to load from different files
+        path to a JSON or YAML hooks file. Repeat this flag to load multiple files
   -hotreload
         watch hooks file for changes and reload them automatically
   -http-methods string
@@ -55,7 +57,10 @@ Usage of webhook:
         truncate X-Request-Id header to limit; default no limit
 ```
 
-Use any of the above specified flags to override their default behavior.
+Use these flags to override the defaults. With `-ansible-state-db`, put
+the file in a private directory writable by the webhook process. Persist
+that directory across restarts or container replacements.
+[SQLite queue behavior](Ansible-Setup.md#queues-timeouts-and-logs)
 
 # Live reloading hooks
 If you are running an OS that supports the HUP or USR1 signal, you can use it to trigger hooks reload from hooks file, without restarting the webhook instance.
