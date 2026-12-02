@@ -54,7 +54,7 @@ var (
 	maxMultipartMem    = flag.Int64("max-multipart-mem", 1<<20, "maximum memory in bytes for parsing multipart form data before disk caching")
 	httpMethods        = flag.String("http-methods", "", `set default allowed HTTP methods (ie. "POST"); separate methods with comma`)
 	pidPath            = flag.String("pidfile", "", "create PID file at the given path")
-	ansibleStateDB     = flag.String("ansible-state-db", "", "SQLite file for GitHub webhook delivery and Ansible job state")
+	ansibleStateDB     = flag.String("ansible-state-db", "", "SQLite file for the durable Ansible job queue and GitHub deliveries")
 
 	responseHeaders hook.ResponseHeaders
 	hooksFiles      hook.HooksFiles
@@ -282,6 +282,10 @@ func main() {
 		}
 	}
 
+	if err := ansibleJobs.resume(); err != nil {
+		fmt.Fprintf(os.Stderr, "Could not resume the Ansible queue: %v\n", err)
+		os.Exit(1)
+	}
 	setupSignals()
 	if watcher != nil {
 		go watchForFileChange()
@@ -761,7 +765,6 @@ func handleHook(h *hook.Hook, r *hook.Request) (string, error) {
 
 func runHook(ctx context.Context, h *hook.Hook, r *hook.Request, limit string) (string, error) {
 	usesAnsible := h.RunsAnsible()
-	started := time.Now()
 	cmd, err := newHookCommand(ctx, h, r, limit)
 	if err != nil {
 		if usesAnsible && h.AnsibleJobs == nil {
@@ -769,8 +772,15 @@ func runHook(ctx context.Context, h *hook.Hook, r *hook.Request, limit string) (
 		}
 		return "", err
 	}
-	cmd.Dir = h.CommandWorkingDirectory
+	return runHookCommand(cmd, h, r.ID, collectHookInputs(h, r), ansibleSecretEnv(h.AnsibleJobs))
+}
 
+type hookInputs struct {
+	Env   []string
+	Files []hook.FileParameter
+}
+
+func collectHookInputs(h *hook.Hook, r *hook.Request) hookInputs {
 	envs, errors := h.ExtractCommandArgumentsForEnv(r)
 
 	for _, err := range errors {
@@ -783,43 +793,52 @@ func runHook(ctx context.Context, h *hook.Hook, r *hook.Request, limit string) (
 		log.Printf("[%s] error extracting command arguments for file: %s\n", r.ID, err)
 	}
 
-	for i := range files {
-		tmpfile, err := ioutil.TempFile(h.CommandWorkingDirectory, files[i].EnvName)
+	return hookInputs{Env: envs, Files: files}
+}
+
+func runHookCommand(cmd *exec.Cmd, h *hook.Hook, requestID string, inputs hookInputs, secretEnv []string) (string, error) {
+	usesAnsible := h.RunsAnsible()
+	started := time.Now()
+	cmd.Dir = h.CommandWorkingDirectory
+
+	for _, file := range inputs.Files {
+		tmpfile, err := ioutil.TempFile(h.CommandWorkingDirectory, file.EnvName)
 		if err != nil {
-			log.Printf("[%s] error creating temp file [%s]", r.ID, err)
+			log.Printf("[%s] error creating temp file [%s]", requestID, err)
 			continue
 		}
 		defer func() {
 			if err := os.Remove(tmpfile.Name()); err != nil {
-				log.Printf("[%s] could not remove hook temporary file", r.ID)
+				log.Printf("[%s] could not remove hook temporary file", requestID)
 			}
 		}()
-		if _, err := tmpfile.Write(files[i].Data); err != nil {
+		if _, err := tmpfile.Write(file.Data); err != nil {
 			tmpfile.Close()
-			log.Printf("[%s] error writing file %s [%s]", r.ID, tmpfile.Name(), err)
+			log.Printf("[%s] error writing file %s [%s]", requestID, tmpfile.Name(), err)
 			continue
 		}
 		if err := tmpfile.Close(); err != nil {
-			log.Printf("[%s] error closing file %s [%s]", r.ID, tmpfile.Name(), err)
+			log.Printf("[%s] error closing file %s [%s]", requestID, tmpfile.Name(), err)
 			continue
 		}
 
 		name, err := filepath.Abs(tmpfile.Name())
 		if err != nil {
-			log.Printf("[%s] could not resolve hook temporary file path", r.ID)
+			log.Printf("[%s] could not resolve hook temporary file path", requestID)
 			continue
 		}
-		envs = append(envs, files[i].EnvName+"="+name)
+		inputs.Env = append(inputs.Env, file.EnvName+"="+name)
 	}
 
 	processEnv := os.Environ()
 	if usesAnsible {
-		processEnv = ansibleProcessEnvironment(processEnv, h.AnsibleJobs)
+		processEnv = ansibleProcessEnvironment(processEnv, secretEnv)
 	}
-	cmd.Env = append(processEnv, envs...)
+	cmd.Env = append(processEnv, inputs.Env...)
 
 	if usesAnsible {
 		var out []byte
+		var err error
 		if h.AnsibleJobs == nil && h.CaptureCommandOutput {
 			out, err = cmd.CombinedOutput()
 		} else {
@@ -830,22 +849,22 @@ func runHook(ctx context.Context, h *hook.Hook, r *hook.Request, limit string) (
 			if cmd.ProcessState != nil {
 				exitCode = cmd.ProcessState.ExitCode()
 			}
-			log.Printf("[%s] Ansible hook %q exit_code=%d duration=%s", r.ID, h.ID, exitCode, time.Since(started))
+			log.Printf("[%s] Ansible hook %q exit_code=%d duration=%s", requestID, h.ID, exitCode, time.Since(started))
 		}
 		return string(out), err
 	}
 
-	log.Printf("[%s] executing %s (%s) with arguments %q and environment %s using %s as cwd\n", r.ID, cmd.Args[0], cmd.Path, cmd.Args, envs, cmd.Dir)
+	log.Printf("[%s] executing %s (%s) with arguments %q and environment %s using %s as cwd\n", requestID, cmd.Args[0], cmd.Path, cmd.Args, inputs.Env, cmd.Dir)
 
 	out, err := cmd.CombinedOutput()
 
-	log.Printf("[%s] command output: %s\n", r.ID, out)
+	log.Printf("[%s] command output: %s\n", requestID, out)
 
 	if err != nil {
-		log.Printf("[%s] error occurred: %+v\n", r.ID, err)
+		log.Printf("[%s] error occurred: %+v\n", requestID, err)
 	}
 
-	log.Printf("[%s] finished handling %s\n", r.ID, h.ID)
+	log.Printf("[%s] finished handling %s\n", requestID, h.ID)
 
 	return string(out), err
 }

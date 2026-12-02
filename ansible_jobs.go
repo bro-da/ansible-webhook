@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -78,24 +79,31 @@ func selectAnsibleRun(h *hook.Hook, r *http.Request) (ansibleSelection, bool) {
 	return selection, selection.playbook != "" && selection.target.Limit != ""
 }
 
-func ansibleProcessEnvironment(env []string, config *hook.AnsibleJobs) []string {
-	secrets := make(map[string]bool)
-	addSecrets := func(config *hook.AnsibleJobs) {
-		if config == nil {
-			return
-		}
-		for _, target := range config.Targets {
-			secrets[target.SecretEnv] = true
-		}
-		if config.GitHub != nil {
-			secrets[config.GitHub.SecretEnv] = true
-		}
+func ansibleSecretEnv(config *hook.AnsibleJobs) []string {
+	if config == nil {
+		return nil
 	}
-	addSecrets(config)
+	names := make([]string, 0, len(config.Targets)+1)
+	for _, target := range config.Targets {
+		names = append(names, target.SecretEnv)
+	}
+	if config.GitHub != nil {
+		names = append(names, config.GitHub.SecretEnv)
+	}
+	return names
+}
+
+func ansibleProcessEnvironment(env []string, exclude []string) []string {
+	secrets := make(map[string]bool, len(exclude))
+	for _, name := range exclude {
+		secrets[name] = true
+	}
 	hooksMu.RLock()
 	for _, hooks := range loadedHooksFromFiles {
 		for _, h := range hooks {
-			addSecrets(h.AnsibleJobs)
+			for _, name := range ansibleSecretEnv(h.AnsibleJobs) {
+				secrets[name] = true
+			}
 		}
 	}
 	hooksMu.RUnlock()
@@ -141,14 +149,14 @@ type ansibleWork struct {
 	hook      *hook.Hook
 	request   *hook.Request
 	selection ansibleSelection
-	persist   bool
 }
 
 type ansibleJobQueue struct {
-	mu     sync.Mutex
-	jobs   map[string]*ansibleJob
-	queues map[string][]ansibleWork
-	db     *sql.DB
+	mu             sync.Mutex
+	jobs           map[string]*ansibleJob
+	queues         map[string][]ansibleWork
+	db             *sql.DB
+	durableWorkers map[string]bool
 }
 
 var ansibleJobs = ansibleJobQueue{
@@ -178,7 +186,7 @@ func (q *ansibleJobQueue) lookupJob(id string) (ansibleJob, error) {
 		return *stored, nil
 	}
 	if q.db != nil {
-		return loadGitHubJob(q.db, id)
+		return loadAnsibleJob(q.db, id)
 	}
 	return ansibleJob{}, nil
 }
@@ -196,11 +204,33 @@ func (q *ansibleJobQueue) submit(h *hook.Hook, r *hook.Request, selection ansibl
 
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	oldest := q.prune(job.QueuedAt)
+	if q.db != nil {
+		return q.submitDurable(h, r, selection, job, delivery)
+	}
 	if delivery != nil {
-		if q.db == nil {
-			return ansibleJob{}, false, errors.New("GitHub delivery store is unavailable")
+		return ansibleJob{}, false, errors.New("GitHub delivery store is unavailable")
+	}
+	oldest := q.prune(job.QueuedAt)
+	if len(q.jobs) >= ansibleJobLimit {
+		if oldest == nil {
+			return ansibleJob{}, false, errAnsibleQueueFull
 		}
+		delete(q.jobs, oldest.ID)
+	}
+	stored := job
+	q.jobs[job.ID] = &stored
+	queue := selection.target.Queue
+	_, active := q.queues[queue]
+	q.queues[queue] = append(q.queues[queue], ansibleWork{&stored, h, r, selection})
+	if !active {
+		go q.run(queue)
+	}
+	return job, false, nil
+}
+
+// submitDurable is called with q.mu locked so an idle worker cannot miss a new job.
+func (q *ansibleJobQueue) submitDurable(h *hook.Hook, r *hook.Request, selection ansibleSelection, job ansibleJob, delivery *githubDelivery) (ansibleJob, bool, error) {
+	if delivery != nil {
 		id, err := findGitHubJob(q.db, h.ID, *delivery)
 		if err != nil {
 			return ansibleJob{}, false, err
@@ -210,40 +240,100 @@ func (q *ansibleJobQueue) submit(h *hook.Hook, r *hook.Request, selection ansibl
 			return existing, true, err
 		}
 	}
-	if len(q.jobs) >= ansibleJobLimit {
-		if oldest == nil {
-			return ansibleJob{}, false, errAnsibleQueueFull
-		}
+
+	directory, err := filepath.Abs(h.CommandWorkingDirectory)
+	if err != nil {
+		return ansibleJob{}, false, err
 	}
-	if delivery != nil {
-		inserted, err := recordGitHubJob(q.db, job, *delivery)
+	run := persistedAnsibleRun{
+		Playbook: selection.playbook, Inventory: h.AnsibleInventory, Directory: directory,
+		Limit: selection.target.Limit, Timeout: h.AnsibleJobs.RunTimeout,
+		Inputs: collectHookInputs(h, r), SecretEnv: ansibleSecretEnv(h.AnsibleJobs),
+	}
+	queue := selection.target.Queue
+	inserted, err := enqueueAnsibleJob(q.db, queue, job, run, delivery)
+	if err != nil {
+		return ansibleJob{}, false, err
+	}
+	if !inserted {
+		id, err := findGitHubJob(q.db, h.ID, *delivery)
 		if err != nil {
 			return ansibleJob{}, false, err
 		}
-		if !inserted {
-			id, err := findGitHubJob(q.db, h.ID, *delivery)
-			if err != nil {
-				return ansibleJob{}, false, err
-			}
-			if id == "" {
-				return ansibleJob{}, false, errors.New("could not reserve a unique job ID")
-			}
-			existing, err := q.lookupJob(id)
-			return existing, true, err
+		if id == "" {
+			return ansibleJob{}, false, errors.New("could not reserve a unique job ID")
 		}
+		existing, err := q.lookupJob(id)
+		return existing, true, err
 	}
-	if len(q.jobs) >= ansibleJobLimit {
-		delete(q.jobs, oldest.ID)
-	}
-	stored := job
-	q.jobs[job.ID] = &stored
-	queue := selection.target.Queue
-	_, active := q.queues[queue]
-	q.queues[queue] = append(q.queues[queue], ansibleWork{&stored, h, r, selection, delivery != nil})
-	if !active {
-		go q.run(queue)
-	}
+	q.startDurableWorker(queue)
 	return job, false, nil
+}
+
+// startDurableWorker is called with q.mu locked.
+func (q *ansibleJobQueue) startDurableWorker(queue string) {
+	if q.durableWorkers == nil {
+		q.durableWorkers = make(map[string]bool)
+	}
+	if !q.durableWorkers[queue] {
+		q.durableWorkers[queue] = true
+		go q.runDurable(queue)
+	}
+}
+
+func (q *ansibleJobQueue) resume() error {
+	if q.db == nil {
+		return nil
+	}
+	queues, err := pendingAnsibleQueues(q.db)
+	if err != nil {
+		return err
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for _, queue := range queues {
+		q.startDurableWorker(queue)
+	}
+	return nil
+}
+
+func (q *ansibleJobQueue) runDurable(queue string) {
+	for {
+		q.mu.Lock()
+		job, run, err := claimAnsibleJob(q.db, queue)
+		if err == nil && job.ID == "" {
+			delete(q.durableWorkers, queue)
+			q.mu.Unlock()
+			return
+		}
+		q.mu.Unlock()
+		if err != nil {
+			log.Printf("Could not claim an Ansible job in queue %q: %v", queue, err)
+			time.Sleep(time.Second)
+			continue
+		}
+		completed := executeAnsibleJob(job, run.Timeout, func(ctx context.Context) error {
+			h := &hook.Hook{
+				ID: job.Hook, ExecutePlaybook: run.Playbook, AnsibleInventory: run.Inventory,
+				CommandWorkingDirectory: run.Directory, AnsibleJobs: &hook.AnsibleJobs{},
+			}
+			cmd, err := newHookCommand(ctx, h, &hook.Request{ID: job.ID}, run.Limit)
+			if err != nil {
+				return err
+			}
+			_, err = runHookCommand(cmd, h, job.ID, run.Inputs, run.SecretEnv)
+			return err
+		})
+		for {
+			if err := finishAnsibleJob(q.db, completed); err != nil {
+				log.Printf("Could not persist status for Ansible job %s: %v", job.ID, err)
+				time.Sleep(time.Second)
+				continue
+			}
+			break
+		}
+		logAnsibleJob(completed)
+	}
 }
 
 func (q *ansibleJobQueue) run(queue string) {
@@ -260,44 +350,52 @@ func (q *ansibleJobQueue) run(queue string) {
 		q.queues[queue] = pending[1:]
 		started := time.Now().UTC()
 		work.job.Status, work.job.StartedAt = "running", &started
+		job := *work.job
 		q.mu.Unlock()
 
-		ctx, cancel := context.WithTimeout(context.Background(), work.hook.AnsibleJobs.RunTimeout)
 		h := *work.hook
 		h.ExecutePlaybook = work.selection.playbook
-		_, err := runHook(ctx, &h, work.request, work.selection.target.Limit)
-		timedOut := errors.Is(ctx.Err(), context.DeadlineExceeded)
-		cancel()
-		status := "succeeded"
-		var exitCode *int
-		var exitErr *exec.ExitError
-		switch {
-		case timedOut:
-			status = "timed-out"
-		case err != nil:
-			status = "failed"
-			if errors.As(err, &exitErr) {
-				code := exitErr.ExitCode()
-				exitCode = &code
-			}
-		default:
-			code := 0
-			exitCode = &code
-		}
-		finished := time.Now().UTC()
+		job = executeAnsibleJob(job, h.AnsibleJobs.RunTimeout, func(ctx context.Context) error {
+			_, err := runHook(ctx, &h, work.request, work.selection.target.Limit)
+			return err
+		})
 		q.mu.Lock()
-		work.job.Status, work.job.FinishedAt, work.job.ExitCode = status, &finished, exitCode
-		if work.persist {
-			if err := saveGitHubJob(q.db, *work.job); err != nil {
-				log.Printf("Could not persist status for Ansible job %s: %v", work.job.ID, err)
-			}
-		}
+		*work.job = job
 		q.mu.Unlock()
-		if exitCode != nil {
-			log.Printf("Ansible job %s hook=%q target=%q status=%s exit_code=%d duration=%s", work.job.ID, h.ID, work.selection.targetAlias, status, *exitCode, finished.Sub(started))
-		} else {
-			log.Printf("Ansible job %s hook=%q target=%q status=%s duration=%s", work.job.ID, h.ID, work.selection.targetAlias, status, finished.Sub(started))
+		logAnsibleJob(job)
+	}
+}
+
+func executeAnsibleJob(job ansibleJob, timeout time.Duration, execute func(context.Context) error) ansibleJob {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	err := execute(ctx)
+	finished := time.Now().UTC()
+	job.FinishedAt = &finished
+	var exitErr *exec.ExitError
+	switch {
+	case errors.Is(ctx.Err(), context.DeadlineExceeded):
+		job.Status = "timed-out"
+	case err != nil:
+		job.Status = "failed"
+		if errors.As(err, &exitErr) {
+			code := exitErr.ExitCode()
+			job.ExitCode = &code
 		}
+	default:
+		job.Status = "succeeded"
+		code := 0
+		job.ExitCode = &code
+	}
+	return job
+}
+
+func logAnsibleJob(job ansibleJob) {
+	duration := job.FinishedAt.Sub(*job.StartedAt)
+	if job.ExitCode != nil {
+		log.Printf("Ansible job %s hook=%q target=%q status=%s exit_code=%d duration=%s", job.ID, job.Hook, job.Target, job.Status, *job.ExitCode, duration)
+	} else {
+		log.Printf("Ansible job %s hook=%q target=%q status=%s duration=%s", job.ID, job.Hook, job.Target, job.Status, duration)
 	}
 }
 

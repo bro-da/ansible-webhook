@@ -44,7 +44,21 @@
 
     - name: Allocate a container and a loopback port
       ansible.builtin.command:
-        argv: [docker, create, --cidfile, "{{ container_id_file }}", --publish, "127.0.0.1::9000", --env, WEBHOOK_TEST_TOKEN, "{{ test_image }}"]
+        argv:
+          - docker
+          - create
+          - --cidfile
+          - "{{ container_id_file }}"
+          - --publish
+          - 127.0.0.1::9000
+          - --env
+          - WEBHOOK_TEST_TOKEN
+          - "{{ test_image }}"
+          - -hooks
+          - /etc/ansible-webhook/hooks.yaml
+          - -verbose
+          - -ansible-state-db
+          - /ansible/webhook.sqlite
       environment:
         WEBHOOK_TEST_TOKEN: "{{ test_token }}"
       changed_when: true

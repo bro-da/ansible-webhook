@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"path/filepath"
+	"reflect"
 	"sync"
 	"testing"
 
@@ -19,14 +20,13 @@ func TestGitHubDeliveryDeduplication(t *testing.T) {
 	defer func() { db.Close() }()
 
 	const queueName = "staging"
-	h := &hook.Hook{ID: "deploy-staging"}
+	h := &hook.Hook{ID: "deploy-staging", AnsibleJobs: &hook.AnsibleJobs{}}
 	selection := ansibleSelection{targetAlias: queueName, target: hook.AnsibleTarget{
 		Queue: queueName, SecretEnv: "STAGING_TOKEN",
 	}}
 	q := ansibleJobQueue{
-		db:     db,
-		jobs:   make(map[string]*ansibleJob),
-		queues: map[string][]ansibleWork{queueName: nil}, // Keep the worker paused.
+		db:             db,
+		durableWorkers: map[string]bool{queueName: true}, // Keep the worker paused.
 	}
 	original := githubDelivery{"original", sha256.Sum256([]byte("signed push"))}
 	replay := githubDelivery{"another-id", original.body}
@@ -55,8 +55,12 @@ func TestGitHubDeliveryDeduplication(t *testing.T) {
 			newJobs++
 		}
 	}
-	if newJobs != 1 || len(q.queues[queueName]) != 1 {
-		t.Fatalf("parallel deliveries created %d jobs and %d work items", newJobs, len(q.queues[queueName]))
+	var queued int
+	if err := db.QueryRow("SELECT COUNT(*) FROM ansible_queue WHERE status = 'queued'").Scan(&queued); err != nil {
+		t.Fatal(err)
+	}
+	if newJobs != 1 || queued != 1 {
+		t.Fatalf("parallel deliveries created %d jobs and %d work items", newJobs, queued)
 	}
 
 	if job, duplicate, err := q.submit(h, &hook.Request{}, selection, &replay); err != nil || !duplicate || job.ID != id {
@@ -75,7 +79,73 @@ func TestGitHubDeliveryDeduplication(t *testing.T) {
 	}
 	afterRestart := ansibleJobQueue{db: db, jobs: make(map[string]*ansibleJob)}
 	job, duplicate, err := afterRestart.submit(h, &hook.Request{}, selection, &replay)
-	if err != nil || !duplicate || job.ID != id || job.Status != "interrupted" || job.FinishedAt == nil || job.secretEnv != "STAGING_TOKEN" {
-		t.Fatalf("replay after restart did not return interrupted job: %+v, %t, %v", job, duplicate, err)
+	if err != nil || !duplicate || job.ID != id || job.Status != "queued" || job.secretEnv != "STAGING_TOKEN" {
+		t.Fatalf("replay after restart did not return pending job: %+v, %t, %v", job, duplicate, err)
+	}
+}
+
+func TestAnsibleQueueRecoveryPreservesPendingWork(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "queue.sqlite")
+	db, err := openAnsibleState(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { db.Close() }()
+
+	job := ansibleJob{Hook: "deploy", Status: "queued", secretEnv: "DEPLOY_TOKEN"}
+	run := persistedAnsibleRun{
+		Playbook: "deploy.yml", Limit: "staging", Directory: t.TempDir(),
+		Inputs: hookInputs{Env: []string{"HOOK_REVISION=first"}, Files: []hook.FileParameter{{EnvName: "HOOK_FILE", Data: []byte{1, 2, 3}}}},
+	}
+	for _, id := range []string{"running-before-shutdown", "first-waiting", "second-waiting"} {
+		job.ID = id
+		inserted, err := enqueueAnsibleJob(db, "staging", job, run, nil)
+		if err != nil || !inserted {
+			t.Fatalf("could not queue %s: %v", id, err)
+		}
+	}
+	active, _, err := claimAnsibleJob(db, "staging")
+	if err != nil || active.ID != "running-before-shutdown" || active.StartedAt == nil {
+		t.Fatalf("unexpected active job: %+v, %v", active, err)
+	}
+	// A legacy queued record has no execution data and cannot be resumed.
+	_, err = db.Exec(`INSERT INTO github_deliveries VALUES ('old', 'old', X'01', 'old', 'OLD_TOKEN', '{"id":"old","status":"queued"}')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err = openAnsibleState(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{active.ID, "old"} {
+		interrupted, err := loadAnsibleJob(db, id)
+		if err != nil || interrupted.Status != "interrupted" || interrupted.FinishedAt == nil {
+			t.Fatalf("expected interrupted job %s, got %+v, %v", id, interrupted, err)
+		}
+	}
+	queues, err := pendingAnsibleQueues(db)
+	if err != nil || len(queues) != 1 || queues[0] != "staging" {
+		t.Fatalf("expected staging to resume, got %v, %v", queues, err)
+	}
+	for _, id := range []string{"first-waiting", "second-waiting"} {
+		claimed, saved, err := claimAnsibleJob(db, "staging")
+		if err != nil || claimed.ID != id || claimed.Status != "running" || claimed.secretEnv != "DEPLOY_TOKEN" {
+			t.Fatalf("unexpected recovered job: %+v, %v", claimed, err)
+		}
+		if !reflect.DeepEqual(saved, run) {
+			t.Fatalf("recovered execution input differs: %+v", saved)
+		}
+		claimed.Status = "succeeded"
+		if err := finishAnsibleJob(db, claimed); err != nil {
+			t.Fatal(err)
+		}
+		var hasRun bool
+		err = db.QueryRow("SELECT run IS NOT NULL FROM ansible_queue WHERE job_id = ?", id).Scan(&hasRun)
+		if err != nil || hasRun {
+			t.Fatalf("finished job %s retained its execution input: %v", id, err)
+		}
 	}
 }

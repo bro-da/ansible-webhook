@@ -164,10 +164,18 @@ The timeout defaults to 30 minutes and starts when the job runs. A terminal
 job releases its queue. On Unix, a timeout terminates the local Ansible
 process group. Cancellation of remote work depends on the task and connection.
 
-Bearer-authenticated queues and their job records are in memory. A restart
-clears that state. Signed GitHub jobs use the SQLite delivery store described
-below. The process retains up to 128 records and discards finished records
-after one hour or when space is needed for new submissions. Each managed job
+Use `-ansible-state-db` to keep both bearer-authenticated and signed
+GitHub jobs in a durable SQLite queue. Webhook returns HTTP 202 after
+committing the job, and Ansible claims it when its queue is free.
+After a restart, pending jobs resume in order with the configuration
+and request inputs captured when they were accepted. A job already
+claimed at shutdown becomes `interrupted`. Review what it changed
+before submitting another run.
+
+Without the flag, bearer-authenticated jobs use the in-memory queue.
+It keeps up to 128 job records and discards finished records after
+one hour or when space is needed. A restart clears that state.
+SQLite retains job status and GitHub delivery history. Each managed
 request body can be up to 1 MiB.
 
 Managed jobs discard Ansible output. Webhook logs the hook, target, status,
@@ -188,7 +196,7 @@ ansible-playbook -i inventory.ini --limit local --list-hosts verify.yml
 | POST returns `400` | Check that the configured aliases match the request and that each selector is sent once. Send only the target selector when the hook uses a fixed playbook. |
 | POST or status GET returns `401` | Supply the selected target's token in `Authorization: Bearer …`. Status lookup requires the same target credential as submission. |
 | POST returns `403` | A configured trigger rule can reject a request even when its bearer token is valid. Check the rule and the request signature or parameters. |
-| POST returns `503` | All 128 job records are occupied by unfinished work. Wait for a job to finish before submitting again. |
+| POST returns `503` | The in-memory queue may be full, or webhook could not write the SQLite queue. Check the service logs and retry after the queue frees up or storage is available. |
 | Status GET returns `404` | Check the exact `Location` path. The job may have expired, been evicted, or been lost on restart. |
 | Job fails or reports no exit code | Verify that the service can find `ansible-playbook`, read the inventory and playbook paths, and reach the expected hosts. |
 
@@ -282,14 +290,32 @@ volume writable by UID and GID `10001` and add the flag, for example
 `-ansible-state-db /state/webhook.sqlite`. Run one webhook process per
 database, keep it on local storage, and preserve it across restarts.
 
+For example, with the config and token variables already available:
+
+```sh
+docker run --rm --name ansible-webhook \
+  --publish 127.0.0.1:9000:9000 \
+  --env WEBHOOK_LOCAL_TOKEN \
+  --mount "type=bind,source=$PWD,target=/ansible,readonly" \
+  --mount "type=bind,source=$PWD/hooks.yaml,target=/etc/ansible-webhook/hooks.yaml,readonly" \
+  --mount type=volume,source=ansible-webhook-state,target=/state \
+  "${WEBHOOK_IMAGE}" \
+  -hooks /etc/ansible-webhook/hooks.yaml -verbose -ansible-state-db /state/webhook.sqlite
+```
+
+Create the volume and grant UID/GID `10001` write access before first
+use. Pass the status token and signing secret as environment variables
+for GitHub hooks, using the names from your own hook configuration.
+
 A new accepted GitHub delivery returns HTTP `202`. A redelivery or an
 identical signed body sent under a new delivery ID returns HTTP `200` and
 the original job ID and status URL. Reusing an accepted delivery ID with
-a different signed body returns `409`. The database stores delivery IDs,
-body hashes, and job metadata. It retains records across restarts.
-An accepted job with no recorded outcome at restart becomes `interrupted`.
-Investigate that deployment before resubmitting through an authorized
-path. Back up and retain the database to preserve replay protection.
+a different signed body returns `409`. The database stores delivery IDs, body hashes, and job metadata. It
+also stores the selected execution settings and mapped request values
+needed by queued jobs. Webhook clears those inputs when a job finishes
+or is marked interrupted. Keep the SQLite directory private and keep
+deployment secrets in Ansible Vault or a secret manager. Back up the
+database to preserve replay protection and queued work.
 
 ## Review and deploy an immutable image
 
