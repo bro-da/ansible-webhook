@@ -305,7 +305,7 @@ to that full reference and verify it before pulling with a GitHub CLI
 version that supports `gh attestation verify`:
 
 ```sh
-gh attestation verify "oci://${WEBHOOK_IMAGE}" --repo bro-da/ansible-webhook \
+gh attestation verify "oci://${WEBHOOK_IMAGE}" --repo bro-da/ansible-webhook --bundle-from-oci \
   --signer-workflow bro-da/ansible-webhook/.github/workflows/container.yml
 docker pull "${WEBHOOK_IMAGE}"
 ```
