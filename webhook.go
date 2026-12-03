@@ -61,6 +61,7 @@ var (
 	hooksFiles      hook.HooksFiles
 
 	loadedHooksFromFiles = make(map[string]hook.Hooks)
+	hookConfigPaths      = make(map[string][]string)
 	hooksMu              sync.RWMutex
 
 	watcher *fsnotify.Watcher
@@ -100,7 +101,7 @@ func lenLoadedHooks() int {
 }
 
 func main() {
-	flag.Var(&hooksFiles, "hooks", "path to the json file containing defined hooks the webhook should serve, use multiple times to load from different files")
+	flag.Var(&hooksFiles, "hooks", "path to a JSON or YAML hooks configuration, repeat to load multiple files")
 	flag.Var(&responseHeaders, "header", "response header to return, specified in format name=value, use multiple times to set multiple headers")
 
 	// register platform-specific flags
@@ -226,7 +227,7 @@ func main() {
 
 		newHooks := hook.Hooks{}
 
-		err := newHooks.LoadFromFile(hooksFilePath, *asTemplate)
+		paths, err := newHooks.LoadFromFileWithIncludes(hooksFilePath, *asTemplate)
 
 		if err != nil {
 			log.Printf("couldn't load hooks from file! %+v\n", err)
@@ -245,6 +246,7 @@ func main() {
 			}
 
 			loadedHooksFromFiles[hooksFilePath] = newHooks
+			hookConfigPaths[hooksFilePath] = paths
 		}
 	}
 
@@ -271,15 +273,9 @@ func main() {
 		}
 		defer watcher.Close()
 
-		for _, hooksFilePath := range hooksFiles {
-			// set up file watcher
-			log.Printf("setting up file watcher for %s\n", hooksFilePath)
-
-			err = watcher.Add(hooksFilePath)
-			if err != nil {
-				log.Print("error adding hooks file to the watcher\n", err)
-				return
-			}
+		if err := updateHookWatches(); err != nil {
+			log.Printf("couldn't watch hook configuration: %v", err)
+			return
 		}
 	}
 
@@ -968,125 +964,6 @@ func writeHttpResponseCode(w http.ResponseWriter, rid, hookId string, responseCo
 		w.WriteHeader(responseCode)
 	} else {
 		log.Printf("[%s] %s got matched, but the configured return code %d is unknown - defaulting to 200\n", rid, hookId, responseCode)
-	}
-}
-
-func reloadHooks(hooksFilePath string) {
-	hooksInFile := hook.Hooks{}
-
-	// parse and swap
-	log.Printf("attempting to reload hooks from %s\n", hooksFilePath)
-
-	err := hooksInFile.LoadFromFile(hooksFilePath, *asTemplate)
-
-	if err != nil {
-		log.Printf("couldn't load hooks from file! %+v\n", err)
-	} else {
-		hooksMu.Lock()
-		defer hooksMu.Unlock()
-		if _, loaded := loadedHooksFromFiles[hooksFilePath]; !loaded {
-			return
-		}
-		if err := validateGitHubHooks(hooksFilePath, hooksInFile); err != nil {
-			log.Printf("Could not reload hooks: %v", err)
-			return
-		}
-		seenHooksIds := make(map[string]bool)
-
-		log.Printf("found %d hook(s) in file\n", len(hooksInFile))
-
-		for _, hook := range hooksInFile {
-			wasHookIDAlreadyLoaded := false
-
-			for _, loadedHook := range loadedHooksFromFiles[hooksFilePath] {
-				if loadedHook.ID == hook.ID {
-					wasHookIDAlreadyLoaded = true
-					break
-				}
-			}
-
-			if (matchLoadedHookLocked(hook.ID) != nil && !wasHookIDAlreadyLoaded) || seenHooksIds[hook.ID] {
-				log.Printf("error: hook with the id %s has already been loaded!\nplease check your hooks file for duplicate hooks ids!", hook.ID)
-				log.Println("reverting hooks back to the previous configuration")
-				return
-			}
-
-			seenHooksIds[hook.ID] = true
-			log.Printf("\tloaded: %s\n", hook.ID)
-		}
-
-		loadedHooksFromFiles[hooksFilePath] = hooksInFile
-	}
-}
-
-func reloadAllHooks() {
-	hooksMu.RLock()
-	files := append(hook.HooksFiles(nil), hooksFiles...)
-	hooksMu.RUnlock()
-	for _, hooksFilePath := range files {
-		reloadHooks(hooksFilePath)
-	}
-}
-
-func removeHooks(hooksFilePath string) {
-	hooksMu.Lock()
-	for _, hook := range loadedHooksFromFiles[hooksFilePath] {
-		log.Printf("\tremoving: %s\n", hook.ID)
-	}
-
-	newHooksFiles := hooksFiles[:0]
-	for _, filePath := range hooksFiles {
-		if filePath != hooksFilePath {
-			newHooksFiles = append(newHooksFiles, filePath)
-		}
-	}
-
-	hooksFiles = newHooksFiles
-
-	removedHooksCount := len(loadedHooksFromFiles[hooksFilePath])
-
-	delete(loadedHooksFromFiles, hooksFilePath)
-	hooksMu.Unlock()
-
-	log.Printf("removed %d hook(s) that were loaded from file %s\n", removedHooksCount, hooksFilePath)
-
-	if !*verbose && !*noPanic && lenLoadedHooks() == 0 {
-		log.SetOutput(os.Stdout)
-		log.Fatalln("couldn't load any hooks from file!\naborting webhook execution since the -verbose flag is set to false.\nIf, for some reason, you want webhook to run without the hooks, either use -verbose flag, or -nopanic")
-	}
-}
-
-func watchForFileChange() {
-	for {
-		select {
-		case event := <-(*watcher).Events:
-			if event.Op&fsnotify.Write == fsnotify.Write {
-				log.Printf("hooks file %s modified\n", event.Name)
-				reloadHooks(event.Name)
-			} else if event.Op&fsnotify.Remove == fsnotify.Remove {
-				if _, err := os.Stat(event.Name); os.IsNotExist(err) {
-					log.Printf("hooks file %s removed, no longer watching this file for changes, removing hooks that were loaded from it\n", event.Name)
-					(*watcher).Remove(event.Name)
-					removeHooks(event.Name)
-				}
-			} else if event.Op&fsnotify.Rename == fsnotify.Rename {
-				time.Sleep(100 * time.Millisecond)
-				if _, err := os.Stat(event.Name); os.IsNotExist(err) {
-					// file was removed
-					log.Printf("hooks file %s removed, no longer watching this file for changes, and removing hooks that were loaded from it\n", event.Name)
-					(*watcher).Remove(event.Name)
-					removeHooks(event.Name)
-				} else {
-					// file was overwritten
-					log.Printf("hooks file %s overwritten\n", event.Name)
-					reloadHooks(event.Name)
-					(*watcher).Remove(event.Name)
-					(*watcher).Add(event.Name)
-				}
-			}
-		case err := <-(*watcher).Errors:
-			log.Println("watcher error:", err)
-		}
 	}
 }
 

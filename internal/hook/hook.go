@@ -1,7 +1,6 @@
 package hook
 
 import (
-	"bytes"
 	"crypto/hmac"
 	"crypto/sha1"
 	"crypto/sha256"
@@ -23,10 +22,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"text/template"
 	"time"
-
-	"github.com/ghodss/yaml"
 )
 
 // Constants used to specify the parameter source
@@ -742,58 +738,6 @@ func (h *Hook) ExtractCommandArgumentsForFile(r *Request) ([]FileParameter, []er
 
 // Hooks is an array of Hook objects
 type Hooks []Hook
-
-// LoadFromFile attempts to load hooks from the specified file, which
-// can be either JSON or YAML.  The asTemplate parameter causes the file
-// contents to be parsed as a Go text/template prior to unmarshalling.
-func (h *Hooks) LoadFromFile(path string, asTemplate bool) error {
-	if path == "" {
-		return nil
-	}
-
-	// parse hook file for hooks
-	file, e := os.ReadFile(path)
-
-	if e != nil {
-		return e
-	}
-
-	if asTemplate {
-		funcMap := template.FuncMap{
-			"cat":        cat,
-			"credential": credential,
-			"getenv":     getenv,
-		}
-
-		tmpl, err := template.New("hooks").Funcs(funcMap).Parse(string(file))
-		if err != nil {
-			return err
-		}
-
-		var buf bytes.Buffer
-
-		err = tmpl.Execute(&buf, nil)
-		if err != nil {
-			return err
-		}
-
-		file = buf.Bytes()
-	}
-
-	var hooks Hooks
-	if err := yaml.Unmarshal(file, &hooks); err != nil {
-		return err
-	}
-
-	for _, hook := range hooks {
-		if err := hook.validateAnsible(); err != nil {
-			return fmt.Errorf("hook %q: %w", hook.ID, err)
-		}
-	}
-
-	*h = hooks
-	return nil
-}
 
 // Append appends hooks unless the new hooks contain a hook with an ID that already exists
 func (h *Hooks) Append(other *Hooks) error {

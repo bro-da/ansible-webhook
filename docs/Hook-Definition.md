@@ -2,6 +2,9 @@
 
 Hooks are defined as objects in the JSON or YAML hooks configuration file. Set `id` and configure a command, a fixed Ansible playbook, or an Ansible job.
 
+Use [modular configuration files](Modular-Configuration.md) to include
+whole hook lists or reuse settings inside individual hooks.
+
 ## Properties (keys)
 
  * `id` - specifies the ID of your hook. This value is used to create the HTTP endpoint (http://yourserver:port/hooks/your-hook-id)

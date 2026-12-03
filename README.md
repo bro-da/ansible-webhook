@@ -15,6 +15,7 @@ the status URL returned when a job is submitted.
 - [Ansible Vault](docs/Ansible-Setup.md#load-deployment-credentials-with-ansible-vault) for deployment credentials.
 - [Testing and image releases](docs/Ansible-Setup.md#run-the-molecule-scenario) for Go tests, Molecule, GHCR, SBOMs, and provenance.
 - [Hook configuration](docs/Hook-Definition.md) and [command-line flags](docs/Webhook-Parameters.md) for the full reference.
+- [Modular configuration files](docs/Modular-Configuration.md) for native includes and shared settings.
 
 ## Upstream webhook ![build-status][badge]
 
